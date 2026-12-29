@@ -3,6 +3,8 @@ export {
   APPROVAL_ZOOM_LEVELS,
   ApprovalCardsController,
   buildMaintainerApprovalCard,
+  computeNextStatelessTextFoldView,
+  normalizeZoomLevel,
   type ApprovalCardsSessionOptions,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,

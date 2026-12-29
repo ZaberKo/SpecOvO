@@ -221,6 +221,7 @@ export class GateWorkflowEngine {
       resolveThreadReplyAnchor: (projectId, task) =>
         this.resolveThreadReplyAnchor(projectId, task),
       listMaintainerRecipients: (projectId) => this.listMaintainerRecipients(projectId),
+      resolveMemberName: (projectId, openId) => this.resolveName(projectId, openId),
       isProjectMemberOrMaintainer: (projectId, openId) =>
         this.isProjectMemberOrMaintainer(projectId, openId),
       isWorkflowThreadBusy: (projectId, slug) =>

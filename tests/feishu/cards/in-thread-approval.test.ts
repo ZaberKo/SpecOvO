@@ -355,7 +355,8 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(outsiderApprove.toast?.type).toBe("error");
     expect(controller.isLocked()).toBe(false);
 
-    // 6. Authorized Maintainer clicks `[ Approve ]` -> locks card in-place to `Approved by Alice`
+    // 6. Authorized group member clicks `[ Approve ]` -> folds items back to `Points` while preserving
+    // interactive TextFold zoom/unfold + inline screenshots, and locks bottom row to `Approved by Alice`
     const maintApprove = await controller.handleCardAction({
       operator: { open_id: "ou_maint_alice", name: "Alice" },
       action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
@@ -365,9 +366,30 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     const approvedJson = JSON.stringify(maintApprove.card?.data);
     expect(approvedJson).toContain("<text_tag color='green'>Approved</text_tag>");
     expect(approvedJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
-    expect(approvedJson).toContain("Reviewed Items (3)");
+    expect(approvedJson).not.toContain("Reviewed Items");
     expect(approvedJson).not.toContain("btn_approve");
-    expect(approvedJson).not.toContain("az_pts");
+    // TextFold zoom controls (`az_pts`, `az_brf`, `az_ful`) and folded `tf_box_0..2` rows remain active!
+    expect(approvedJson).toContain("az_pts");
+    expect(approvedJson).toContain("tf_box_1");
+    expect(approvedJson).not.toContain("img_v3_proof"); // Folded at `Points` right after approve
+
+    // 7. Clicking item 2 (`itemIndex: 1`) AFTER `[ Approve ]` unfolds `.local-open` and renders inline screenshot `img_v3_proof`!
+    const postApproveUnfold = await controller.handleCardAction({
+      operator: { open_id: "ou_member_dev" },
+      action: {
+        value: {
+          action: APPROVAL_CARD_ACTIONS.TOGGLE_ITEM,
+          itemIndex: 1,
+          zoomLevel: "points",
+          openItems: [],
+        },
+      },
+    });
+    expect(postApproveUnfold.toast).toBeUndefined();
+    const postApproveUnfoldJson = JSON.stringify(postApproveUnfold.card?.data);
+    expect(postApproveUnfoldJson).toContain("img_v3_proof");
+    expect(postApproveUnfoldJson).toContain("<font color='green'>✓</font> **Approved by Alice**");
+
     expect(approvedEvents).toEqual([
       expect.objectContaining({
         kind: "approval_verified",
@@ -478,6 +500,8 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     expect(JSON.stringify(supersededCard)).toContain(
       "<text_tag color='neutral'>Superseded</text_tag>",
     );
+    expect(JSON.stringify(supersededCard)).toContain("tf_box_0");
+    expect(JSON.stringify(supersededCard)).toContain("az_pts");
 
     const dangling = new ApprovalCardsController({
       client: mock.client,
@@ -492,6 +516,31 @@ describe("In-Thread Authentic TextFold Point-First Markdown Approval Cards", () 
     await dangling.postToThread("om_thread_root_2");
     const closed = await dangling.markSuperseded("Closed — workflow merged");
     expect(JSON.stringify(closed)).toContain("<text_tag color='neutral'>Closed</text_tag>");
+    expect(JSON.stringify(closed)).toContain("tf_box_0");
+
+    // Verify resolveOperatorName resolves ordinary bound-group Member display names when event.operator.name is omitted
+    const memberCtrl = new ApprovalCardsController({
+      client: mock.client,
+      approvalSessionId: "sess_member_name",
+      projectId: "demo-app",
+      taskSlug: "member-name-slug",
+      phase: "acceptance",
+      revisionRound: 1,
+      reviewSubmission: SAMPLE_PLAN_SUBMISSION,
+      getMaintainers: () => [{ openId: "ou_maint_alice", name: "ou_maint_alice" }],
+      resolveOperatorName: (openId) => (openId === "ou_member_zaber" ? "Zaber" : openId),
+      isAuthorizedApprover: (openId) => openId === "ou_member_zaber",
+    });
+    await memberCtrl.postToThread("om_thread_root_3");
+    const memberApproved = await memberCtrl.handleCardAction({
+      operator: { open_id: "ou_member_zaber" },
+      action: { value: { action: APPROVAL_CARD_ACTIONS.APPROVE } },
+    });
+    expect(memberApproved.toast?.type).toBe("success");
+    expect(JSON.stringify(memberApproved.card?.data)).toContain(
+      "<font color='green'>✓</font> **Approved by Zaber**",
+    );
+    expect(JSON.stringify(memberApproved.card?.data)).not.toContain("ou_member_zaber");
 
     const card = buildMaintainerApprovalCard({
       approvalSessionId: "sess_clean",

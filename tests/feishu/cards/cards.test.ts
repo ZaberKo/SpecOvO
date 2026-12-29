@@ -1048,7 +1048,9 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(siblingBUpdates).toHaveLength(1);
       const siblingBJson = JSON.stringify(siblingBUpdates[0]);
       expect(siblingBJson).toContain("<font color='green'>✓</font> **Handled by Maintainer A: Approved**");
-      expect(siblingBJson).toContain("Reviewed Items (1)");
+      expect(siblingBJson).not.toContain("Reviewed Items");
+      expect(siblingBJson).toContain("tf_box_0");
+      expect(siblingBJson).toContain("az_pts");
       expect(siblingBJson).not.toContain("btn_locked_status");
       expect(siblingBJson).not.toContain("btn_approve");
       expect(siblingBJson).not.toContain("appr_rev_form");

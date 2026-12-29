@@ -9,6 +9,8 @@ export {
   APPROVAL_CARD_ACTIONS,
   APPROVAL_ZOOM_LEVELS,
   buildMaintainerApprovalCard,
+  computeNextStatelessTextFoldView,
+  normalizeZoomLevel,
   type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
   type FlaggedDecisionCategory,

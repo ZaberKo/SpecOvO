@@ -13,8 +13,8 @@ import { updateCardKitWithSequenceRetry } from "../schema-guard.js";
 import {
   APPROVAL_CARD_ACTIONS,
   buildMaintainerApprovalCard,
+  computeNextStatelessTextFoldView,
   deriveRiskTier,
-  normalizeZoomLevel,
   phaseDisplayTitle,
   resolveFoldItems,
   resolvePhaseAndGate,
@@ -62,6 +62,8 @@ export interface ApprovalCardsSessionOptions {
   flaggedDecisions?: readonly FlaggedDecisionItem[];
   blockingFindings?: readonly string[];
   getMaintainers: () => MaintainerRecipient[] | Promise<MaintainerRecipient[]>;
+  /** Optional display-name resolver covering all bound-group members (`Maintainer` and `Member`). */
+  resolveOperatorName?: (openId: string) => string | Promise<string>;
   isAuthorizedReviewer?: (openId: string) => boolean | Promise<boolean>;
   isAuthorizedApprover?: (openId: string) => boolean | Promise<boolean>;
   isThreadBusy?: () => boolean;
@@ -86,16 +88,6 @@ function readStringField(
     }
   }
   return "";
-}
-
-function parseItemIndex(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
-    return raw;
-  }
-  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    return Number.parseInt(raw.trim(), 10);
-  }
-  return undefined;
 }
 
 /**
@@ -223,6 +215,8 @@ export class ApprovalCardsController {
     if (this.isLocked()) {
       return null;
     }
+    this.zoomLevel = "points";
+    this.localOpenItems.clear();
     this.supersededByRound = nextRound;
     return this.pushAllDispatchedCardsInPlace();
   }
@@ -231,6 +225,8 @@ export class ApprovalCardsController {
     if (this.isLocked()) {
       return null;
     }
+    this.zoomLevel = "points";
+    this.localOpenItems.clear();
     this.closedReason = reason.trim() || "Closed — workflow advanced";
     return this.pushAllDispatchedCardsInPlace();
   }
@@ -318,6 +314,25 @@ export class ApprovalCardsController {
     const actionKind = typeof actionValue.action === "string" ? actionValue.action : "";
     const isThreadMode = this.threadCardRecord !== null;
 
+    // Global level switch (`[ Points ] [ Brief ] [ Full ]`) and per-item `.local-open` toggle
+    // stay active both before and after `Approved` / `Closed` / `Superseded` resolution so
+    // readers can continue inspecting folded items and inline verification screenshots.
+    const foldUpdate = computeNextStatelessTextFoldView({
+      action: actionKind,
+      actionValue,
+      currentZoomLevel: this.zoomLevel,
+      currentOpenItems: this.localOpenItems,
+      itemCount: resolveFoldItems(this.options).length,
+    });
+    if (foldUpdate.handled) {
+      this.zoomLevel = foldUpdate.zoomLevel;
+      this.localOpenItems.clear();
+      for (const idx of foldUpdate.openItems) {
+        this.localOpenItems.add(idx);
+      }
+      return this.respondWithCurrentCard(isThreadMode, operatorId);
+    }
+
     if (this.supersededByRound !== undefined) {
       return this.respondWithCurrentCard(isThreadMode, operatorId, {
         type: "info",
@@ -345,43 +360,28 @@ export class ApprovalCardsController {
       });
     }
 
-    // Global level switch (`[ Points ] [ Brief ] [ Full ]`): sets global level and clears per-item `.local-open` overrides (`reader.js:1071`).
-    if (actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM) {
-      this.zoomLevel = normalizeZoomLevel(actionValue.zoomLevel);
-      this.localOpenItems.clear();
-      return this.respondWithCurrentCard(isThreadMode, operatorId);
-    }
-
-    // Per-item `.local-open` toggle (`reader.js:1892` `toggleUnit`): opens/closes clicked item in-place, supporting multiple open items simultaneously.
-    if (actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM) {
-      const itemCount = resolveFoldItems(this.options).length;
-      if (actionValue.zoomLevel === "points" || actionValue.zoomLevel === "brief") {
-        this.zoomLevel = actionValue.zoomLevel;
-      }
-      if (Array.isArray(actionValue.openItems)) {
-        this.localOpenItems.clear();
-        for (const entry of actionValue.openItems) {
-          const parsed = parseItemIndex(entry);
-          if (parsed !== undefined && parsed < itemCount) {
-            this.localOpenItems.add(parsed);
-          }
-        }
-      }
-      const targetIdx = parseItemIndex(actionValue.itemIndex);
-      if (targetIdx !== undefined && targetIdx < itemCount && this.zoomLevel !== "full") {
-        if (this.localOpenItems.has(targetIdx)) {
-          this.localOpenItems.delete(targetIdx);
-        } else {
-          this.localOpenItems.add(targetIdx);
-        }
-      }
-      return this.respondWithCurrentCard(isThreadMode, operatorId);
-    }
-
     const maintainers = await this.options.getMaintainers();
     const matchedMaintainer = maintainers.find((m) => m.openId.trim() === operatorId);
+    let resolvedViaOperatorCallback: string | undefined;
+    if (this.options.resolveOperatorName) {
+      try {
+        const candidate = (await this.options.resolveOperatorName(operatorId))?.trim();
+        if (candidate && candidate !== operatorId) {
+          resolvedViaOperatorCallback = candidate;
+        }
+      } catch {
+        // Best-effort member name resolution; fall back gracefully.
+      }
+    }
+    const maintainerName =
+      matchedMaintainer?.name.trim() && matchedMaintainer.name.trim() !== operatorId
+        ? matchedMaintainer.name.trim()
+        : undefined;
     const operatorDisplayName =
-      matchedMaintainer?.name.trim() || event.operator?.name?.trim() || operatorId;
+      resolvedViaOperatorCallback ||
+      maintainerName ||
+      event.operator?.name?.trim() ||
+      operatorId;
 
     const isAuthorizedApprover = await isAuthorizedCallbackMember(operatorId, {
       checkMaintainersFirst: true,
@@ -684,6 +684,8 @@ export class ApprovalCardsController {
     skipImmediateThreadPush?: boolean;
   }): Promise<CardKitV2Card> {
     const resolvedAt = this.nowIso();
+    this.zoomLevel = "points";
+    this.localOpenItems.clear();
     this.resolution = {
       gate: this.gate,
       phase: this.phase,

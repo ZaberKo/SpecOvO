@@ -1679,10 +1679,33 @@ describe('Single-Worktree In-Thread Approval Cards, Orchestrator Wake Flows, Sin
       expect(healed.card?.type).toBe('raw');
       const healedJson = JSON.stringify(healed.card?.data);
       expect(healedJson).toContain("<text_tag color='green'>Approved</text_tag>");
-      expect(healedJson).toContain('Reviewed Items (1)');
+      expect(healedJson).not.toContain('Reviewed Items');
+      expect(healedJson).toContain('tf_box_0');
+      expect(healedJson).toContain('az_pts');
       expect(healedJson).toContain("<font color='green'>✓</font> **Approved by Bob Maintainer**");
       expect(healedJson).not.toContain('btn_locked_status');
       expect(healedJson).not.toContain('btn_approve');
+
+      // Stateless post-merge / post-restart zoom switch to `Full` works without a nagging toast!
+      const zoomedAfterRestart = await runtime2.handleCardAction({
+        operator: { open_id: 'ou_maint_a' },
+        context: { open_message_id: planMsgId },
+        action: {
+          value: {
+            approvalSessionId: planSessionId,
+            projectId: 'merged-heal-proj',
+            taskSlug: 'code-checklist-merge',
+            phase: 'plan',
+            revisionRound: 1,
+            action: APPROVAL_CARD_ACTIONS.SET_ZOOM,
+            zoomLevel: 'full',
+          },
+        },
+      });
+      expect(zoomedAfterRestart.toast).toBeUndefined();
+      expect(JSON.stringify(zoomedAfterRestart.card?.data)).toContain(
+        "<font color='green'>✓</font> **Approved by Bob Maintainer**",
+      );
     } finally {
       await runtime2.dispose();
     }

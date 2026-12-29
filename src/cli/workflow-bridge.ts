@@ -15,7 +15,11 @@ import {
   type ConfigProviderCatalog,
   type StreamingReplyFoldRegistry,
 } from '../feishu/cards/index.js';
-import type { SpecCloudDocsMirror } from '../feishu/docs/index.js';
+import {
+  FeishuChatMemberNameCache,
+  isFeishuOpenId,
+  type SpecCloudDocsMirror,
+} from '../feishu/docs/index.js';
 import type { FeishuSdkClient } from '../feishu/types.js';
 import {
   ensureGlobalLarkCliProfile,
@@ -372,6 +376,37 @@ export function createDaemonWorkflowHandlers(
     await botControl.start();
 
     const effectiveDashboard: ProjectDashboardPort = options.dashboard ?? dashboardController;
+    const memberNameCache = new FeishuChatMemberNameCache();
+    const resolveMemberName =
+      options.resolveMemberName ??
+      (async (projectId: string, openId: string): Promise<string> => {
+        const cleanId = openId.trim();
+        if (!cleanId) {
+          return openId;
+        }
+        const fromRoleSync = ctx.gateway.roleSync?.getKnownMemberName?.(projectId, cleanId)?.trim();
+        if (fromRoleSync && !isFeishuOpenId(fromRoleSync)) {
+          return fromRoleSync;
+        }
+        const project = ctx.store.getProject(projectId);
+        if (!project?.chatId) {
+          return cleanId;
+        }
+        try {
+          const resolvedMap = await memberNameCache.resolveForWorkflows({
+            chatId: project.chatId,
+            tasks: [{ requesterId: cleanId }],
+            client: getClient(projectId),
+          });
+          const fromChat = resolvedMap.get(cleanId)?.trim();
+          if (fromChat && !isFeishuOpenId(fromChat)) {
+            return fromChat;
+          }
+        } catch {
+          // Best-effort chat member lookup; fall back to openId.
+        }
+        return cleanId;
+      });
 
     const runtime = createSpecovoWorkflowRuntime({
       store: ctx.store,
@@ -393,7 +428,7 @@ export function createDaemonWorkflowHandlers(
         ? { useHerdrSupervisor: options.useHerdrSupervisor }
         : {}),
       ...(options.getMirror ? { getMirror: options.getMirror } : {}),
-      ...(options.resolveMemberName ? { resolveMemberName: options.resolveMemberName } : {}),
+      resolveMemberName,
       ...(options.idleHibernationMs !== undefined
         ? { idleHibernationMs: options.idleHibernationMs }
         : {}),

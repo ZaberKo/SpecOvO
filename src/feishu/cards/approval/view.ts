@@ -20,7 +20,6 @@ import type {
 import {
   assertValidCardV2Schema,
   buildLinearContainer,
-  buildStyledCollapsiblePanel,
   escapeCardMarkdownOutsideCode,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
@@ -165,6 +164,81 @@ export function normalizeZoomLevel(raw: unknown): ApprovalCardZoomLevel {
     return raw;
   }
   return "points";
+}
+
+function parseStatelessItemIndex(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return raw;
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    return Number.parseInt(raw.trim(), 10);
+  }
+  return undefined;
+}
+
+export function computeNextStatelessTextFoldView(params: {
+  readonly action: string;
+  readonly actionValue: Record<string, unknown>;
+  readonly currentZoomLevel: ApprovalCardZoomLevel;
+  readonly currentOpenItems: ReadonlySet<number>;
+  readonly itemCount: number;
+}): {
+  readonly handled: boolean;
+  readonly zoomLevel: ApprovalCardZoomLevel;
+  readonly openItems: Set<number>;
+} {
+  if (params.action === APPROVAL_CARD_ACTIONS.SET_ZOOM) {
+    return {
+      handled: true,
+      zoomLevel: normalizeZoomLevel(params.actionValue.zoomLevel),
+      openItems: new Set<number>(),
+    };
+  }
+  if (params.action === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM) {
+    const nextZoom: ApprovalCardZoomLevel =
+      params.actionValue.zoomLevel === "points" ||
+      params.actionValue.zoomLevel === "brief" ||
+      params.actionValue.zoomLevel === "full"
+        ? params.actionValue.zoomLevel
+        : params.currentZoomLevel;
+    const nextOpen = new Set<number>();
+    if (Array.isArray(params.actionValue.openItems)) {
+      for (const entry of params.actionValue.openItems) {
+        const parsed = parseStatelessItemIndex(entry);
+        if (parsed !== undefined && parsed < params.itemCount) {
+          nextOpen.add(parsed);
+        }
+      }
+    } else {
+      for (const existing of params.currentOpenItems) {
+        if (existing >= 0 && existing < params.itemCount) {
+          nextOpen.add(existing);
+        }
+      }
+    }
+    const targetIdx = parseStatelessItemIndex(params.actionValue.itemIndex);
+    if (
+      targetIdx !== undefined &&
+      targetIdx < params.itemCount &&
+      nextZoom !== "full"
+    ) {
+      if (nextOpen.has(targetIdx)) {
+        nextOpen.delete(targetIdx);
+      } else {
+        nextOpen.add(targetIdx);
+      }
+    }
+    return {
+      handled: true,
+      zoomLevel: nextZoom,
+      openItems: nextOpen,
+    };
+  }
+  return {
+    handled: false,
+    zoomLevel: params.currentZoomLevel,
+    openItems: new Set<number>(params.currentOpenItems),
+  };
 }
 
 function stripOuterBold(text: string): string {
@@ -407,35 +481,11 @@ function buildApprovalLeadElements(
   return out;
 }
 
-function buildResolvedApprovalElements(params: {
+function buildResolvedApprovalFooterElement(params: {
   readonly resolution: GateApprovalResolution;
   readonly deliveryMode: "thread" | "dm";
-  readonly items: readonly ReviewFoldItem[];
-}): { readonly lockLabel: string; readonly elements: CardKitV2Element[] } {
-  const { resolution, deliveryMode, items } = params;
-  const out: CardKitV2Element[] = [];
-
-  const reviewedLines = items
-    .map((item, idx) => `${idx + 1}. ${escapeCardMarkdownOutsideCode(stripOuterBold(item.point))}`)
-    .filter((line) => line.length > 0);
-
-  if (reviewedLines.length > 0) {
-    out.push(
-      buildStyledCollapsiblePanel({
-        elementId: "appr_rev_items",
-        title: `Reviewed Items (${reviewedLines.length})`,
-        expanded: false,
-        elements: [
-          {
-            tag: "markdown",
-            element_id: "appr_rev_items_md",
-            text_size: "notation",
-            content: reviewedLines.join("\n"),
-          },
-        ],
-      }),
-    );
-  }
+}): { readonly lockLabel: string; readonly element: CardKitV2Element } {
+  const { resolution, deliveryMode } = params;
 
   const isLegacyDm =
     resolution.source === "dm_card" ||
@@ -454,13 +504,14 @@ function buildResolvedApprovalElements(params: {
     ? `\nNote: ${escapeCardMarkdownText(resolution.remark.trim())}`
     : "";
 
-  out.push({
-    tag: "markdown",
-    element_id: "approval_locked_msg",
-    content: `${statusIcon} **${escapeCardMarkdownText(lockLabel)}**${remarkLine}`,
-  });
-
-  return { lockLabel, elements: out };
+  return {
+    lockLabel,
+    element: {
+      tag: "markdown",
+      element_id: "approval_locked_msg",
+      content: `${statusIcon} **${escapeCardMarkdownText(lockLabel)}**${remarkLine}`,
+    },
+  };
 }
 
 function buildFullItemChildElements(params: {
@@ -923,10 +974,6 @@ export function buildMaintainerApprovalCard(
   const blockingFindings =
     params.blockingFindings ?? params.reviewSubmission?.blockingFindings ?? [];
   const items = resolveFoldItems(params);
-  const isLocked =
-    params.supersededByRound !== undefined ||
-    params.closedReason !== undefined ||
-    Boolean(params.resolution);
 
   const openSet = new Set<number>();
   if (params.openItemIndices && zoomLevel !== "full") {
@@ -961,7 +1008,7 @@ export function buildMaintainerApprovalCard(
       phaseTitle: topMeta.phaseTitle,
       revisionRound: params.revisionRound,
       ...(topMeta.statusTag ? { statusTag: topMeta.statusTag } : {}),
-      showZoomSwitch: !isLocked && items.length > 0,
+      showZoomSwitch: items.length > 0,
       zoomLevel,
       basePayload,
     }),
@@ -971,49 +1018,6 @@ export function buildMaintainerApprovalCard(
       element_id: "appr_hr",
     },
   ];
-
-  if (params.supersededByRound !== undefined) {
-    const supersededText = `Superseded by Round ${params.supersededByRound}`;
-    elements.push({
-      tag: "markdown",
-      element_id: "appr_sup_msg",
-      text_size: "notation",
-      content: `<font color='grey'>${supersededText} — use the latest approval card below</font>`,
-    });
-
-    return finalizeApprovalCard({
-      summary: `${supersededText} (${params.taskSlug})`,
-      elements,
-    });
-  }
-
-  if (params.closedReason !== undefined) {
-    const closedText = params.closedReason.trim() || "Closed — workflow advanced";
-    elements.push({
-      tag: "markdown",
-      element_id: "appr_closed_msg",
-      text_size: "notation",
-      content: `<font color='grey'>${escapeCardMarkdownText(closedText)}</font>`,
-    });
-
-    return finalizeApprovalCard({
-      summary: `${closedText} (${params.taskSlug})`,
-      elements,
-    });
-  }
-
-  if (params.resolution) {
-    const resolved = buildResolvedApprovalElements({
-      resolution: params.resolution,
-      deliveryMode,
-      items,
-    });
-    elements.push(...resolved.elements);
-    return finalizeApprovalCard({
-      summary: `${resolved.lockLabel} (${params.taskSlug})`,
-      elements,
-    });
-  }
 
   if (blockingFindings.length > 0) {
     const findingBullets = blockingFindings
@@ -1046,6 +1050,53 @@ export function buildMaintainerApprovalCard(
     );
   }
 
+  elements.push({
+    tag: "hr",
+    element_id: "appr_hr_btm",
+  });
+
+  if (params.supersededByRound !== undefined) {
+    const supersededText = `Superseded by Round ${params.supersededByRound}`;
+    elements.push({
+      tag: "markdown",
+      element_id: "appr_sup_msg",
+      text_size: "notation",
+      content: `<font color='grey'>${supersededText} — use the latest approval card below</font>`,
+    });
+
+    return finalizeApprovalCard({
+      summary: `${supersededText} (${params.taskSlug})`,
+      elements,
+    });
+  }
+
+  if (params.closedReason !== undefined) {
+    const closedText = params.closedReason.trim() || "Closed — workflow advanced";
+    elements.push({
+      tag: "markdown",
+      element_id: "appr_closed_msg",
+      text_size: "notation",
+      content: `<font color='grey'>${escapeCardMarkdownText(closedText)}</font>`,
+    });
+
+    return finalizeApprovalCard({
+      summary: `${closedText} (${params.taskSlug})`,
+      elements,
+    });
+  }
+
+  if (params.resolution) {
+    const resolved = buildResolvedApprovalFooterElement({
+      resolution: params.resolution,
+      deliveryMode,
+    });
+    elements.push(resolved.element);
+    return finalizeApprovalCard({
+      summary: `${resolved.lockLabel} (${params.taskSlug})`,
+      elements,
+    });
+  }
+
   const isCjk = containsCjk(
     `${params.reviewSubmission?.title ?? ""} ${params.reviewSubmission?.goal ?? ""} ${items.map((i) => i.point).join(" ")}`,
   );
@@ -1054,10 +1105,6 @@ export function buildMaintainerApprovalCard(
     items.some((i) => (zoomLevel === "points" ? i.hasMoreFromPoints : i.hasMoreFromBrief));
 
   elements.push(
-    {
-      tag: "hr",
-      element_id: "appr_hr_btm",
-    },
     buildApprovalActionRow({
       riskTier,
       overrideConfirmStep: params.overrideConfirmStep,

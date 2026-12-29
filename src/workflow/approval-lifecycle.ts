@@ -4,9 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import type { SingleWorktreeManager } from '../execution/index.js';
 import {
+  APPROVAL_CARD_ACTIONS,
   ApprovalCardsController,
   buildMaintainerApprovalCard,
+  computeNextStatelessTextFoldView,
   parseTasksMarkdownChecklist,
+  type ApprovalCardZoomLevel,
   type ApprovalVerifiedWakeEvent,
   type GateApprovalResolution,
   type MaintainerRecipient,
@@ -14,6 +17,7 @@ import {
 } from '../feishu/cards/index.js';
 import {
   approvalPhaseToGateKind,
+  isFeishuOpenId,
   parseReviewMarkdown,
   serializeReviewMarkdown,
   uploadCardMessageScreenshot,
@@ -76,6 +80,7 @@ export interface ApprovalLifecycleDeps {
   readonly getThreadAnchor: (projectId: string, slug: string) => string | undefined;
   readonly resolveThreadReplyAnchor: (projectId: string, task: WorkflowState) => string;
   readonly listMaintainerRecipients: (projectId: string) => Promise<MaintainerRecipient[]>;
+  readonly resolveMemberName: (projectId: string, openId: string) => Promise<string>;
   readonly isProjectMemberOrMaintainer: (projectId: string, openId: string) => boolean;
   readonly isWorkflowThreadBusy: (projectId: string, slug: string) => boolean;
   readonly onApprovalVerified: (
@@ -363,6 +368,7 @@ export class ApprovalLifecycleManager {
         ? { blockingFindings: normalizedSubmission.blockingFindings }
         : {}),
       getMaintainers: () => this.deps.listMaintainerRecipients(project.name),
+      resolveOperatorName: (openId) => this.deps.resolveMemberName(project.name, openId),
       isAuthorizedReviewer: (openId) =>
         this.deps.isProjectMemberOrMaintainer(project.name, openId),
       isAuthorizedApprover: (openId) =>
@@ -550,6 +556,7 @@ export class ApprovalLifecycleManager {
                 : undefined;
 
           if (activePhase && (!cardPhase || cardPhase === activePhase)) {
+            const actionKind = typeof value.action === 'string' ? value.action : '';
             if (
               eventRound !== undefined &&
               task.revisionRound > 0 &&
@@ -560,12 +567,20 @@ export class ApprovalLifecycleManager {
                 phase: activePhase,
                 round: eventRound,
                 supersededByRound: task.revisionRound,
+                actionValue: value,
               });
+              const isReadFoldToggle =
+                actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM ||
+                actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM;
               return {
-                toast: {
-                  type: 'info',
-                  content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
-                },
+                ...(!isReadFoldToggle
+                  ? {
+                      toast: {
+                        type: 'info',
+                        content: `Superseded by Round ${task.revisionRound}. Please use the latest approval card.`,
+                      },
+                    }
+                  : {}),
                 ...(healed ? { card: { type: 'raw', data: healed } } : {}),
               };
             }
@@ -580,12 +595,20 @@ export class ApprovalLifecycleManager {
                 phase: activePhase,
                 round: eventRound ?? 1,
                 supersededByRound: nextRound,
+                actionValue: value,
               });
+              const isReadFoldToggle =
+                actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM ||
+                actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM;
               return {
-                toast: {
-                  type: 'info',
-                  content: 'This approval card has been superseded by a newer card.',
-                },
+                ...(!isReadFoldToggle
+                  ? {
+                      toast: {
+                        type: 'info',
+                        content: 'This approval card has been superseded by a newer card.',
+                      },
+                    }
+                  : {}),
                 ...(healed ? { card: { type: 'raw', data: healed } } : {}),
               };
             }
@@ -599,6 +622,7 @@ export class ApprovalLifecycleManager {
               sessionId,
               ...(cardPhase ? { cardPhase } : {}),
               ...(eventRound !== undefined ? { eventRound } : {}),
+              actionValue: value,
             });
           }
         }
@@ -638,7 +662,9 @@ export class ApprovalLifecycleManager {
       phase: ApprovalPhase;
       round: number;
       supersededByRound?: number;
+      closedReason?: string;
       resolution?: GateApprovalResolution;
+      actionValue?: Record<string, unknown>;
     },
   ): Promise<CardKitV2Card | undefined> {
     const reviewSubmission = await this.loadReviewSubmissionArtifact(
@@ -650,6 +676,15 @@ export class ApprovalLifecycleManager {
     if (!reviewSubmission) {
       return undefined;
     }
+    const actionKind =
+      typeof params.actionValue?.action === 'string' ? params.actionValue.action : '';
+    const foldState = computeNextStatelessTextFoldView({
+      action: actionKind,
+      actionValue: params.actionValue ?? {},
+      currentZoomLevel: 'points' satisfies ApprovalCardZoomLevel,
+      currentOpenItems: new Set<number>(),
+      itemCount: reviewSubmission.items.length,
+    });
     const gate = approvalPhaseToGateKind(params.phase);
     return buildMaintainerApprovalCard({
       approvalSessionId:
@@ -661,9 +696,12 @@ export class ApprovalLifecycleManager {
       gate,
       revisionRound: params.round,
       reviewSubmission,
+      zoomLevel: foldState.zoomLevel,
+      openItemIndices: [...foldState.openItems],
       ...(params.supersededByRound !== undefined
         ? { supersededByRound: params.supersededByRound }
         : {}),
+      ...(params.closedReason !== undefined ? { closedReason: params.closedReason } : {}),
       ...(params.resolution ? { resolution: params.resolution } : {}),
       deliveryMode: 'thread',
     });
@@ -676,6 +714,7 @@ export class ApprovalLifecycleManager {
       sessionId?: string;
       cardPhase?: ApprovalPhase;
       eventRound?: number;
+      actionValue?: Record<string, unknown>;
     },
   ): Promise<FeishuCardActionResponse> {
     const phase: ApprovalPhase =
@@ -698,33 +737,60 @@ export class ApprovalLifecycleManager {
     const wasChangesRequested = gateRecord?.status === 'changes_requested';
 
     let resolution: GateApprovalResolution | undefined;
+    let closedReason: string | undefined;
     if (hasMovedPastGate || wasChangesRequested) {
-      const handledById = gateRecord?.approvedBy ?? task.requesterId;
-      const handledByName =
-        gateRecord?.approvedByName?.trim() || gateRecord?.approvedBy?.trim() || 'Maintainer';
-      resolution = {
-        gate,
-        phase,
-        projectId,
-        taskSlug: task.slug,
-        revisionRound: round,
-        decision: wasChangesRequested ? 'Rejected' : 'Approved',
-        handledById,
-        handledByName,
-        ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
-        source: 'thread_card',
-        resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
-      };
+      if (gateRecord?.status === 'approved' || wasChangesRequested) {
+        const handledById = gateRecord?.approvedBy ?? task.requesterId;
+        let storedName = gateRecord?.approvedByName?.trim() || '';
+        if (!storedName || isFeishuOpenId(storedName)) {
+          const resolved = (await this.deps.resolveMemberName(projectId, handledById)).trim();
+          if (resolved && !isFeishuOpenId(resolved)) {
+            storedName = resolved;
+          }
+        }
+        const handledByName = storedName || gateRecord?.approvedBy?.trim() || 'Maintainer';
+        resolution = {
+          gate,
+          phase,
+          projectId,
+          taskSlug: task.slug,
+          revisionRound: round,
+          decision: wasChangesRequested ? 'Rejected' : 'Approved',
+          handledById,
+          handledByName,
+          ...(gateRecord?.remark ? { remark: gateRecord.remark } : {}),
+          source: 'thread_card',
+          resolvedAt: gateRecord?.approvedAt ?? gateRecord?.decidedAt ?? task.updatedAt,
+        };
+      } else {
+        closedReason = `Closed — workflow is ${task.stage}`;
+      }
+    } else if (task.stage === 'abandoned') {
+      closedReason = 'Closed — workflow abandoned';
     }
 
-    const rehydratedLockedCard = resolution
-      ? await this.buildRehydratedLockedApprovalCard(projectId, task, {
-          ...(params.sessionId ? { sessionId: params.sessionId } : {}),
-          phase,
-          round,
-          resolution,
-        })
-      : undefined;
+    const rehydratedLockedCard =
+      resolution || closedReason
+        ? await this.buildRehydratedLockedApprovalCard(projectId, task, {
+            ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+            phase,
+            round,
+            ...(resolution ? { resolution } : {}),
+            ...(closedReason ? { closedReason } : {}),
+            ...(params.actionValue ? { actionValue: params.actionValue } : {}),
+          })
+        : undefined;
+
+    const actionKind =
+      typeof params.actionValue?.action === 'string' ? params.actionValue.action : '';
+    const isReadFoldToggle =
+      actionKind === APPROVAL_CARD_ACTIONS.SET_ZOOM ||
+      actionKind === APPROVAL_CARD_ACTIONS.TOGGLE_ITEM;
+    if (isReadFoldToggle && rehydratedLockedCard) {
+      return {
+        card: { type: 'raw', data: rehydratedLockedCard },
+      };
+    }
 
     const toastContent = resolution
       ? resolution.decision === 'Approved'
@@ -779,6 +845,7 @@ export class ApprovalLifecycleManager {
         ? { blockingFindings: reviewSubmission.blockingFindings }
         : {}),
       getMaintainers: () => this.deps.listMaintainerRecipients(projectId),
+      resolveOperatorName: (openId) => this.deps.resolveMemberName(projectId, openId),
       isAuthorizedReviewer: (openId) =>
         this.deps.isProjectMemberOrMaintainer(projectId, openId),
       isAuthorizedApprover: (openId) =>
