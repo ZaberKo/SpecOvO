@@ -188,6 +188,30 @@ Clean single-font opening summary without non-goal clutter.
     expect(rehydrated.items[0]?.screenshots).toEqual([
       { imgKey: "img_v3_uploaded_1", caption: "Search modal proof" },
     ]);
+
+    // Regression: Chinese review items where the LLM chained clauses with full-width semicolons `；`
+    // and only 2 periods `。` still fold cleanly into 3 distinct tiers (`Points -> Brief -> Full`)!
+    const cjkSemicolonMd = `---
+title: "滑动翻页"
+---
+
+在 slide 阅读区域增加触屏单指左右滑与桌面触控板横向双指滑动翻页。
+
+1. 在 slide 沙箱 \`iframe\` 内注入触屏单指左右滑翻页：水平位移 \`>= 60px\` 且横向位移大于纵向 \`1.5\` 倍时，左滑翻下一页、右滑翻上一页。监听采用 \`passive: true\` 被动模式且不调用 \`preventDefault()\`，不拦截页面原生纵向滚动；直接复用既有导航桥消息 \`{ type: 'evoclass:navigate', token, delta }\`，多指与 \`touchcancel\` 自动放弃。
+2. 手机打开课程文件夹：手机上 \`showDirectoryPicker()\` 不可用，会走 \`<input type="file" webkitdirectory multiple>\` 回退；把现在 \`display: none\` 的隐藏输入改成“视觉隐藏但仍渲染”的离屏输入（去掉 \`hidden\` 属性，不使用 \`pointer-events: none\`），否则 iOS Safari 点击按钮后打不开文件选择器。iOS Safari 18.4+ 与 Chrome Android 132+ 支持选择文件夹；更旧的系统或应用内浏览器不支持时明确提示换用桌面浏览器。
+`;
+    const cjkParsed = parseReviewMarkdown(cjkSemicolonMd);
+    // Item 1: 1st sentence ends at `。`, 2nd sentence splits at top-level `；` so `hasMoreFromBrief` is true!
+    expect(cjkParsed.items[0]?.hasMoreFromPoints).toBe(true);
+    expect(cjkParsed.items[0]?.hasMoreFromBrief).toBe(true);
+    expect(cjkParsed.items[0]?.secondSentence).toContain("不拦截页面原生纵向滚动；");
+    expect(cjkParsed.items[0]?.secondSentence).not.toContain("touchcancel");
+    // Item 2: overly long compound 1st sentence splits at top-level `；` (ignoring `;` inside quotes/parens/code)
+    expect(cjkParsed.items[1]?.point).toBe(
+      "手机打开课程文件夹：手机上 `showDirectoryPicker()` 不可用，会走 `<input type=\"file\" webkitdirectory multiple>` 回退；",
+    );
+    expect(cjkParsed.items[1]?.secondSentence).toContain("否则 iOS Safari 点击按钮后打不开文件选择器。");
+    expect(cjkParsed.items[1]?.hasMoreFromBrief).toBe(true);
   });
 
   it("cycles per-item clicks across all 3 TextFold levels (Points -> Brief -> Full -> Points), skips duplicate levels on 2-sentence items, omits click callbacks on 1-sentence items, renders zero Out of scope sub-blocks, and preserves 3-level cycling across global modes and post-Approve", async () => {

@@ -2,7 +2,7 @@
 
 ## Why
 
-Clicking a numbered item on an in-thread TextFold Approval Card currently toggles a binary `openItems` set (`Points <-> Full`) and disables item clicks at `Full`, skipping the intermediate `Brief` level instead of cycling across all three TextFold tiers (`Points -> Brief -> Full -> Points`). In addition, legacy `Out of scope:`, `Removed / Breaking:`, and `Revision:` metadata slots in workflow review prompts and CardKit rendering produce a mismatched `notation`-font sub-block (`approval_lead_meta` / `appr_rev_deltas`) and induce agents to mechanically dump `proposal.md`'s `## Out of Scope` onto Plan and Outcome Acceptance cards instead of writing a natural 1 to 2 sentence opening overview by engineering judgment.
+Clicking a numbered item on an in-thread TextFold Approval Card previously toggled a binary `openItems` set (`Points <-> Full`), and in Chinese reviews LLMs frequently join the 2nd and 3rd clauses (or long compound 1st sentences) with full-width semicolons (`；`) instead of periods (`。`), leaving items with only two `。`-terminated sentences (`Brief === Full`) so clicking still collapses to 2 states while `Points` becomes bloated. In addition, legacy `Out of scope:`, `Removed / Breaking:`, and `Revision:` metadata slots in workflow review prompts and CardKit rendering produce a mismatched `notation`-font sub-block (`approval_lead_meta` / `appr_rev_deltas`) and induce agents to mechanically dump `proposal.md`'s `## Out of Scope` onto Plan and Outcome Acceptance cards instead of writing a natural 1 to 2 sentence opening overview by engineering judgment.
 
 ## Affected Capabilities
 

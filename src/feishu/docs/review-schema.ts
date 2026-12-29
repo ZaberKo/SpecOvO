@@ -301,6 +301,100 @@ function extractImagesFromLineOutsideCode(
   };
 }
 
+function balanceInlineSpans(s: string): string {
+  let out = s;
+  if ((out.match(/\*\*/g) ?? []).length % 2) {
+    out += "**";
+  }
+  if ((out.match(/`/g) ?? []).length % 2) {
+    out += "`";
+  }
+  return out;
+}
+
+function joinClauseRemainder(left: string, right: string): string {
+  const a = left.trim();
+  const b = right.trim();
+  if (!a) return b;
+  if (!b) return a;
+  const endsCjkPunct = /[。！？；]$/.test(a);
+  const startsCjk = /^[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff“‘「『（《]/.test(b);
+  return endsCjkPunct && startsCjk ? `${a}${b}` : `${a} ${b}`;
+}
+
+/**
+ * Splits a compound clause at its first top-level semicolon (`；`, or ASCII `;` followed by whitespace)
+ * outside inline code spans, parentheses `()`/`（）`, brackets `[]`, and quotes `""`/`“”`
+ * when both halves meet the minimum clause lengths.
+ */
+function splitAtTopLevelSemicolon(
+  text: string,
+  minHeadChars: number,
+  minRestChars: number,
+): { readonly head: string; readonly rest: string } | null {
+  let inCode = false;
+  let parenDepth = 0;
+  let inAsciiDoubleQuote = false;
+  let curlyQuoteDepth = 0;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i] ?? "";
+    if (c === "`") {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) {
+      continue;
+    }
+    if (c === '"' && text[i - 1] !== "\\") {
+      inAsciiDoubleQuote = !inAsciiDoubleQuote;
+      continue;
+    }
+    if (inAsciiDoubleQuote) {
+      continue;
+    }
+    if (c === "“" || c === "「" || c === "『") {
+      curlyQuoteDepth += 1;
+      continue;
+    }
+    if (c === "”" || c === "」" || c === "』") {
+      curlyQuoteDepth = Math.max(0, curlyQuoteDepth - 1);
+      continue;
+    }
+    if (curlyQuoteDepth > 0) {
+      continue;
+    }
+    if (c === "(" || c === "（" || c === "[") {
+      parenDepth += 1;
+      continue;
+    }
+    if (c === ")" || c === "）" || c === "]") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      continue;
+    }
+    if (parenDepth > 0) {
+      continue;
+    }
+
+    const isCjkSemi = c === "；";
+    const isAsciiSemiBoundary = c === ";" && /^\s/.test(text.slice(i + 1));
+    if (!isCjkSemi && !isAsciiSemiBoundary) {
+      continue;
+    }
+
+    const rawHead = text.slice(0, i + 1).trim();
+    const rawRest = text.slice(i + 1).trim();
+    if (rawHead.length >= minHeadChars && rawRest.length >= minRestChars) {
+      return {
+        head: balanceInlineSpans(rawHead),
+        rest: rawRest,
+      };
+    }
+  }
+
+  return null;
+}
+
 export function buildReviewFoldItem(params: {
   readonly index: number;
   readonly rawLines: readonly string[];
@@ -376,7 +470,17 @@ export function buildReviewFoldItem(params: {
   }
 
   const firstParagraph = proseParagraphs[0]!.replace(/^[🔴🟡🟢]\s*/u, "").trim();
-  const s1 = firstSentence(firstParagraph);
+  let s1 = firstSentence(firstParagraph);
+  if (s1.head.length > 36) {
+    const semi1 = splitAtTopLevelSemicolon(s1.head, 14, 12);
+    if (semi1) {
+      s1 = {
+        head: semi1.head,
+        more: true,
+        rest: joinClauseRemainder(semi1.rest, s1.rest),
+      };
+    }
+  }
   const point = s1.head.trim();
   if (!point) {
     throw new Error(
@@ -395,10 +499,20 @@ export function buildReviewFoldItem(params: {
   const restAfterPoint = restParts.join("\n\n").trim();
 
   const s2Source = s1.rest || remainingParagraphs[0] || "";
-  const s2 = s2Source ? firstSentence(s2Source) : { head: "", more: false, rest: "" };
-  const secondSentence = s2.head.trim();
+  let s2 = s2Source ? firstSentence(s2Source) : { head: "", more: false, rest: "" };
   const hasRemainingParagraphsAfterS2 =
     s1.rest ? remainingParagraphs.length > 0 : remainingParagraphs.length > 1;
+  if (!s2.more && !hasRemainingParagraphsAfterS2 && s2.head) {
+    const semi2 = splitAtTopLevelSemicolon(s2.head, 12, 12);
+    if (semi2) {
+      s2 = {
+        head: semi2.head,
+        more: true,
+        rest: semi2.rest,
+      };
+    }
+  }
+  const secondSentence = s2.head.trim();
 
   const hasMoreFromPoints = Boolean(
     restAfterPoint.length > 0 || codeBlocks.length > 0 || screenshots.length > 0,
