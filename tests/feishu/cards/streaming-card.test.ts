@@ -1068,8 +1068,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(
       duringFifthStep.body.elements.filter((el) => el.tag === "collapsible_panel"),
     ).toHaveLength(0);
-    // 3 concrete completed tool actions (`Switch stage → Apply`, `Read spec/OVERVIEW.md:1-40`, `Check Subagents`) + 1 active (`Searching "feishu cardkit 2.0" (+1)…`), with ZERO `… N earlier steps` line and ZERO `✓ Thought` history row!
+    // 3 concrete completed tool actions (`Switch stage → Apply`, `Read spec/OVERVIEW.md:1-40`, `Check Subagents`) + 1 active (`Searching "feishu cardkit 2.0" (+1)…`), with 0 rolled-off concrete actions yet (`str_wait_ear` omitted)!
     expect(duringFifthJson).not.toContain("earlier step");
+    expect(duringFifthJson).not.toContain("str_wait_ear");
     expect(duringFifthJson).not.toContain("✓ Thought");
     expect(duringFifthJson).toContain("✓ Switch stage → Apply");
     expect(duringFifthJson).not.toContain("--note");
@@ -1191,6 +1192,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
     expect(liveDuringSubagentJson).toContain("Waiting for Subagent k9m2xp…");
+    // Root has 4 completed concrete actions (`Switch stage → Apply` rolled off) -> right-aligned `+1 earlier` (`str_wait_ear`) appears!
+    expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ear"');
+    expect(liveDuringSubagentJson).toContain("+1 earlier");
     expect(liveDuringSubagentJson).toContain("Reporting → Orchestrator…");
     expect(liveDuringSubagentJson).not.toContain("正在核查焦点恢复与抽屉互斥");
     expect(liveDuringSubagentJson).not.toContain("earlier step");
@@ -1333,6 +1337,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(afterSubagentToolsJson).toContain("✓ Open Reviewer tab");
     expect(afterSubagentToolsJson).toContain("✓ Reviewer turn completed");
     expect(afterSubagentToolsJson).toContain("<font color='red'>✗ Run pnpm exec vitest run");
+    // Inside `k9m2xp`, 8 child concrete actions completed (3 visible + 5 rolled off) -> right-aligned `+5 earlier` (`sa_we_0`) appears!
+    expect(afterSubagentToolsJson).toContain('"element_id":"sa_we_0"');
+    expect(afterSubagentToolsJson).toContain("+5 earlier");
 
     // Verify flag-first `specovo-bot start --base main <slug>`, `card approval`, `finish --no-merge`, and `lark-cli` semantic phrases directly
     const vocabCheckCard = buildStreamingReplyCard({
@@ -1526,6 +1533,8 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     // All spinners, Stop button, and rolling Thinking/Tool inset boxes are gone; conversational text + collapsed Subagent dialogue remain!
     expect(completedJson).not.toContain("str_act_hr");
     expect(completedJson).not.toContain("str_wait_hst");
+    expect(completedJson).not.toContain("str_wait_ear");
+    expect(completedJson).not.toContain("sa_we_0");
     expect(completedJson).not.toContain("str_stop_row");
     expect(completedJson).not.toContain("img_v3_0238_spinner_cached");
     expect(completedJson).not.toContain("Working…");

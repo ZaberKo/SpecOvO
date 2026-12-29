@@ -7,8 +7,8 @@
 
 ## Global Updates
 
-- `spec/CONSTITUTION.md`: Under `## 3. Conventions & Taste` (`pi-Style Hierarchical Quiescent StreamingReplyCard`), replace the `workflow.showActivity === false` `4-line compact rolling live progress ticker` (`… N earlier steps` + `Thought` / `<tool> <args>` rows) description with the borderless top `3+1` live action feed (`<= 3` recent completed concrete actions + `1` active `transparent: true` spinning status row in unified pill-free English action phrasing, separated from `Subagent` panels and reply prose below by `<hr>`, omitting `… N earlier step(s)` and completed `Thought`/`subagent_spawn` rows, and auto-clearing on completion).
-- `spec/OVERVIEW.md`: Update the `feishu/bot-and-thread-cards.md` capability summary (`## 3. Capability Map`) to describe `workflow.showActivity: false` as the borderless top `3+1` live action feed + `transparent: true` animated spinner auto-clearing on completion.
+- `spec/CONSTITUTION.md`: Under `## 3. Conventions & Taste` (`pi-Style Hierarchical Quiescent StreamingReplyCard`), replace the `workflow.showActivity === false` `4-line compact rolling live progress ticker` (`… N earlier steps` + `Thought` / `<tool> <args>` rows) description with the borderless top `3+1` live action feed (`<= 3` recent completed concrete actions + `1` active `transparent: true` spinning status row in unified pill-free English action phrasing, displaying a quiet right-aligned `<font color='grey'>+<N> earlier</font>` counter on the active row whenever older completed actions have rolled off, separated from `Subagent` panels and reply prose below by `<hr>`, omitting completed `Thought`/`subagent_spawn` rows, and auto-clearing on completion).
+- `spec/OVERVIEW.md`: Update the `feishu/bot-and-thread-cards.md` capability summary (`## 3. Capability Map`) to describe `workflow.showActivity: false` as the borderless top `3+1` live action feed (`+N earlier` right-aligned overflow counter + `transparent: true` animated spinner) auto-clearing on completion.
 
 ## Affected Capabilities
 

@@ -1003,13 +1003,14 @@ function formatCompactStepMarkdown(
 }
 
 /**
- * Reusable horizontal spinning waiting bar (`[ ⟳ <markdown> ]`, plus inline `[ Stop ]`
- * when used as the root active status row with `rowElementId: "str_stop_row"`).
+ * Reusable horizontal spinning waiting bar (`[ ⟳ <markdown> | +N earlier? | [ Stop ]? ]`).
  */
 function buildWaitingActivityRow(params: {
   readonly rowElementId: string;
   readonly iconElementId: string;
   readonly textElementId: string;
+  readonly earlierElementId?: string;
+  readonly hiddenEarlierCount?: number;
   readonly spinnerImgKey?: string;
   readonly stopActionPayload?: Record<string, unknown>;
   readonly statusLabel?: string;
@@ -1047,6 +1048,27 @@ function buildWaitingActivityRow(params: {
     },
   ];
 
+  if (
+    params.hiddenEarlierCount &&
+    params.hiddenEarlierCount > 0 &&
+    params.earlierElementId
+  ) {
+    columns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "center",
+      horizontal_align: "right",
+      elements: [
+        {
+          tag: "markdown",
+          element_id: params.earlierElementId,
+          text_size: "notation",
+          content: `<font color='grey'>+${params.hiddenEarlierCount} earlier</font>`,
+        },
+      ],
+    });
+  }
+
   if (params.stopActionPayload) {
     columns.push({
       tag: "column",
@@ -1069,8 +1091,8 @@ function buildWaitingActivityRow(params: {
 /**
  * Builds the borderless 3+1 live action feed for `showActivity === false`:
  * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent completed concrete tool actions
- *   (omitting completed `Thinking` / `subagent_spawn` rows and omitting any `… N earlier steps` line),
- * - bottom horizontal spinning active row (`⟳ <active action>` + optional `[ Stop ]`).
+ *   (omitting completed `Thinking` / `subagent_spawn` rows and omitting any top `… N earlier steps` line),
+ * - bottom horizontal spinning active row (`⟳ <active action>` + optional right-aligned `+N earlier` + optional `[ Stop ]`).
  */
 function buildCompactRollingActivityElements(params: {
   readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
@@ -1078,6 +1100,7 @@ function buildCompactRollingActivityElements(params: {
   readonly rowElementId: string;
   readonly iconElementId: string;
   readonly textElementId: string;
+  readonly earlierElementId?: string;
   readonly spinnerImgKey?: string;
   readonly stopActionPayload?: Record<string, unknown>;
   readonly fallbackActiveMarkdown?: string;
@@ -1109,6 +1132,7 @@ function buildCompactRollingActivityElements(params: {
   );
   const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
   const visiblePrior = priorActionSteps.slice(-maxHistoryRows);
+  const hiddenEarlierCount = priorActionSteps.length - visiblePrior.length;
 
   const historyLines = visiblePrior.map((step) =>
     formatCompactStepMarkdown(step, "history"),
@@ -1128,6 +1152,10 @@ function buildCompactRollingActivityElements(params: {
       rowElementId: params.rowElementId,
       iconElementId: params.iconElementId,
       textElementId: params.textElementId,
+      ...(params.earlierElementId
+        ? { earlierElementId: params.earlierElementId }
+        : {}),
+      ...(hiddenEarlierCount > 0 ? { hiddenEarlierCount } : {}),
       spinnerImgKey: params.spinnerImgKey,
       ...(params.stopActionPayload
         ? { stopActionPayload: params.stopActionPayload }
@@ -1342,6 +1370,12 @@ function renderSubagentBlock(
       "sa_wm",
       () => alloc.subagentCounter++,
     );
+    const earId = claimUniqueId(
+      alloc,
+      `sa_we_${saSuffix}`,
+      "sa_we",
+      () => alloc.subagentCounter++,
+    );
     innerElements.push(
       ...buildCompactRollingActivityElements({
         steps: block.children,
@@ -1349,6 +1383,7 @@ function renderSubagentBlock(
         rowElementId: rowId,
         iconElementId: iconId,
         textElementId: txtId,
+        earlierElementId: earId,
         spinnerImgKey: tuning.spinnerImgKey,
       }),
     );
@@ -2047,6 +2082,7 @@ export function buildStreamingReplyCard(
       rowElementId: "str_stop_row",
       iconElementId: "str_wait_ico",
       textElementId: "str_wait_txt",
+      earlierElementId: "str_wait_ear",
       spinnerImgKey: state.spinnerImgKey,
       ...(includeStopButton && state.stopActionPayload
         ? { stopActionPayload: state.stopActionPayload }
