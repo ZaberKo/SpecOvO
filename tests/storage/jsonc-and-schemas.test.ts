@@ -326,7 +326,8 @@ describe('JSONC parser, serializer, TypeBox + node:assert validator, and atomic 
     ).toThrowError(SchemaValidationError);
 
     // 6. WorkflowStateSchema supports structured coder/reviewer partial overrides, single-repo branch/card/doc fields, and rejects hardcoded worktree paths
-    expect(WORKFLOW_STAGES).toHaveLength(11);
+    expect(WORKFLOW_STAGES).toHaveLength(12);
+    expect(WORKFLOW_STAGES).toContain('finished');
     for (const stage of WORKFLOW_STAGES) {
       const taskCandidate: WorkflowState = {
         slug: 'add-csv-export',

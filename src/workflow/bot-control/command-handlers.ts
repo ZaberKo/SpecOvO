@@ -35,8 +35,8 @@ import type {
 } from '../types.js';
 import {
   SEMANTIC_WORKFLOW_SLUG_PATTERN,
-  SPECOVO_BOT_USAGE,
   WORKFLOW_STAGE_VERB_TO_LIFECYCLE,
+  formatSpecovoBotUsage,
   isHelpFlag,
   parseFlagOption,
   parseStageArgs,
@@ -192,6 +192,7 @@ async function summarizeProjectForCaller(
   store: SpecovoStore,
   project: ProjectConfig,
   role: 'Global Admin' | 'Maintainer' | 'Member',
+  currentThreadId?: string,
 ): Promise<Record<string, unknown>> {
   const workflows = store
     .listWorkflowSlugs(project.name)
@@ -208,6 +209,13 @@ async function summarizeProjectForCaller(
   const activeWorkflows = workflows
     .filter((w) => isActiveChangeStage(w.stage))
     .map((w) => summarizeWorkflowItem(store, w));
+
+  const currentThreadWorkflow =
+    currentThreadId !== undefined
+      ? (workflows.find(
+          (w) => w.threadId === currentThreadId && isActiveChangeStage(w.stage),
+        )?.slug ?? null)
+      : undefined;
 
   const recentHistory = workflows
     .filter((w) => !isActiveChangeStage(w.stage))
@@ -233,6 +241,7 @@ async function summarizeProjectForCaller(
     yourRole: role,
     initialized: project.initialized,
     ...(currentBranch ? { currentBranch } : {}),
+    ...(currentThreadWorkflow !== undefined ? { currentThreadWorkflow } : {}),
     activeWorkflows,
     recentHistory,
     totalWorkflows: workflows.length,
@@ -441,6 +450,14 @@ export async function readSafeReviewSubmissionFile(params: {
   };
 }
 
+function formatRejectedGroupProjectFlagError(claims: BotTurnTokenPayload): string {
+  if (claims.scope === 'bound_group') {
+    const bound = claims.projectId?.trim() || 'this group\'s bound project';
+    return `\`--project\` is only available in Global Admin Direct Messages; this group is fixed to project "${bound}".`;
+  }
+  return '`--project` is only available in Global Admin Direct Messages; initialize this group first with `specovo-bot init <project> [--repo <git-url>]`.';
+}
+
 function resolveAccessibleProject(
   store: SpecovoStore,
   claims: BotTurnTokenPayload,
@@ -453,10 +470,10 @@ function resolveAccessibleProject(
     if (!currentProjectId) {
       return { ok: false, reason: 'Missing project context for this group.' };
     }
-    if (requestedProject && requestedProject !== currentProjectId) {
+    if (requestedProject !== undefined) {
       return {
         ok: false,
-        reason: `Cross-project access is not allowed from this group (bound to "${currentProjectId}").`,
+        reason: formatRejectedGroupProjectFlagError(claims),
       };
     }
     const project = store.getProject(currentProjectId);
@@ -527,6 +544,9 @@ async function handleStatus(
   }
 
   if (claims.scope === 'unbound_group') {
+    if (requestedProject !== undefined) {
+      return { ok: false, stdout: '', stderr: formatRejectedGroupProjectFlagError(claims) };
+    }
     const boundNow = ctx.store.findProjectByChatId(claims.chatId);
     if (boundNow) {
       const role = resolveProjectMembership(boundNow, claims.senderId) ?? 'Maintainer';
@@ -535,7 +555,7 @@ async function handleStatus(
         stdout: JSON.stringify({
           scope: 'bound_group',
           initialized: boundNow.initialized,
-          project: await summarizeProjectForCaller(ctx.store, boundNow, role),
+          project: await summarizeProjectForCaller(ctx.store, boundNow, role, claims.threadId),
         }),
       };
     }
@@ -580,7 +600,12 @@ async function handleStatus(
       ok: true,
       stdout: JSON.stringify({
         scope: 'bound_group',
-        project: await summarizeProjectForCaller(ctx.store, resolved.project, resolved.role),
+        project: await summarizeProjectForCaller(
+          ctx.store,
+          resolved.project,
+          resolved.role,
+          claims.threadId,
+        ),
       }),
     };
   }
@@ -797,10 +822,18 @@ async function handleCard(
         i = wfFlag.nextIndex;
         continue;
       }
+      const projFlag = parseFlagOption(rest, i, '--project');
+      if (projFlag) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: formatRejectedGroupProjectFlagError(claims),
+        };
+      }
       return {
         ok: false,
         stdout: '',
-        stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>`,
+        stderr: `Unexpected argument "${rest[i]}". Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]`,
       };
     }
 
@@ -809,7 +842,7 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr:
-          'Missing or invalid `--phase`: expected `plan` or `acceptance`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>',
+          'Missing or invalid `--phase`: expected `plan` or `acceptance`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]',
       };
     }
     if (!filePath) {
@@ -817,7 +850,7 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr:
-          'Missing `--file <md-path>`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path>',
+          'Missing `--file <md-path>`. Usage: specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]',
       };
     }
     if (!ctx.handlers.submitApprovalCard) {
@@ -843,7 +876,7 @@ async function handleCard(
         stdout: '',
         stderr: requestedWorkflow
           ? `Workflow "${requestedWorkflow}" was not found in project "${projectId}".`
-          : 'No active workflow is attached to this thread yet. Run `specovo-bot start <workflow-slug>` first.',
+          : 'No active workflow is attached to this thread yet. Run `specovo-bot start <workflow-slug> [--base <ref>]` first (approval cards only apply to the current thread\'s active workflow).',
       };
     }
     if (targetWf.threadId !== claims.threadId) {
@@ -851,6 +884,13 @@ async function handleCard(
         ok: false,
         stdout: '',
         stderr: `Workflow "${targetWf.slug}" belongs to a different thread; approval cards can only be posted inside the workflow's own thread.`,
+      };
+    }
+    if (!isActiveChangeStage(targetWf.stage)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Workflow "${targetWf.slug}" is already "${targetWf.stage}"; approval cards can only be posted for an active workflow.`,
       };
     }
 
@@ -1021,6 +1061,14 @@ async function handleStart(
       i = baseFlag.nextIndex;
       continue;
     }
+    const projFlag = parseFlagOption(args, i, '--project');
+    if (projFlag) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: formatRejectedGroupProjectFlagError(claims),
+      };
+    }
     const tok = args[i]!;
     if (tok.startsWith('-')) {
       return {
@@ -1093,7 +1141,7 @@ async function handleStage(
       ok: false,
       stdout: '',
       stderr:
-        '`specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"]` can only be run inside a bound project group workflow thread.',
+        '`specovo-bot stage <grill|plan|apply|verify|sync> [--note "<short-status>"] [--workflow <slug>]` can only be run inside a bound project group workflow thread.',
     };
   }
 
@@ -1101,26 +1149,61 @@ async function handleStage(
   if (!parsed.ok) {
     return { ok: false, stdout: '', stderr: parsed.error };
   }
-  const { stage: stageVerb, note } = parsed;
+  const { stage: stageVerb, note, workflow: requestedWorkflow } = parsed;
 
   const projectId = claims.projectId.trim();
-  const activeThreadWf = ctx.store
-    .listWorkflows(projectId)
-    .find((wf) => wf.threadId === claims.threadId && isActiveChangeStage(wf.stage));
-  if (!activeThreadWf) {
-    return {
-      ok: false,
-      stdout: '',
-      stderr:
-        'No active workflow is attached to this thread. Run `specovo-bot start <workflow-slug>` first.',
-    };
+  const workflows = ctx.store.listWorkflows(projectId);
+  const activeThreadWf = workflows.find(
+    (wf) => wf.threadId === claims.threadId && isActiveChangeStage(wf.stage),
+  );
+  let targetWf: WorkflowState | undefined;
+  if (requestedWorkflow !== undefined) {
+    if (!SAFE_IDENTIFIER_PATTERN.test(requestedWorkflow)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Invalid workflow slug "${requestedWorkflow}".`,
+      };
+    }
+    targetWf = ctx.store.getWorkflowState(projectId, requestedWorkflow);
+    if (!targetWf) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Workflow "${requestedWorkflow}" was not found in project "${projectId}".`,
+      };
+    }
+    if (targetWf.threadId !== claims.threadId) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Workflow "${targetWf.slug}" belongs to a different thread; stage transitions can only run inside that workflow's own thread.`,
+      };
+    }
+    if (!isActiveChangeStage(targetWf.stage)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Workflow "${targetWf.slug}" is already "${targetWf.stage}" and cannot transition stages.`,
+      };
+    }
+  } else {
+    targetWf = activeThreadWf;
+    if (!targetWf) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr:
+          'No active workflow is attached to this thread. Run `specovo-bot start <workflow-slug> [--base <ref>]` first (stage transitions only apply to the current thread\'s active workflow).',
+      };
+    }
   }
 
   const workflowStage = WORKFLOW_STAGE_VERB_TO_LIFECYCLE[stageVerb];
   const handlerRes = ctx.handlers.setWorkflowStage
     ? await ctx.handlers.setWorkflowStage({
         projectId,
-        slug: activeThreadWf.slug,
+        slug: targetWf.slug,
         chatId: claims.chatId,
         senderId: claims.senderId,
         threadId: claims.threadId,
@@ -1141,7 +1224,7 @@ async function handleStage(
 
   if (!ctx.handlers.setWorkflowStage) {
     try {
-      ctx.store.updateWorkflowState(projectId, activeThreadWf.slug, (cur) => ({
+      ctx.store.updateWorkflowState(projectId, targetWf.slug, (cur) => ({
         ...cur,
         stage: workflowStage,
         updatedAt: new Date().toISOString(),
@@ -1153,13 +1236,13 @@ async function handleStage(
 
   const message =
     (handlerRes && handlerRes.ok && handlerRes.message) ||
-    `Updated workflow "${activeThreadWf.slug}" stage to ${stageVerb} (${workflowStage})${note ? `: ${note}` : ''}.`;
+    `Updated workflow "${targetWf.slug}" stage to ${stageVerb} (${workflowStage})${note ? `: ${note}` : ''}.`;
 
   return {
     ok: true,
     stdout: JSON.stringify({
       ok: true,
-      workflow: activeThreadWf.slug,
+      workflow: targetWf.slug,
       stageVerb,
       workflowStage,
       ...(note !== undefined ? { note } : {}),
@@ -1174,15 +1257,22 @@ async function handleFinish(
   args: readonly string[],
 ): Promise<BotControlExecResult> {
   let isAbandon = false;
+  let noMerge = false;
   let targetBranch: string | undefined;
   let commitSha: string | undefined;
   let requestedProject: string | undefined;
+  let explicitWorkflowFlag: string | undefined;
   let positionalSlug: string | undefined;
 
   for (let i = 0; i < args.length; ) {
     const token = args[i]!;
     if (token === '--abandon') {
       isAbandon = true;
+      i += 1;
+      continue;
+    }
+    if (token === '--no-merge') {
+      noMerge = true;
       i += 1;
       continue;
     }
@@ -1200,6 +1290,13 @@ async function handleFinish(
       i = commitFlag.nextIndex;
       continue;
     }
+    const wfFlag = parseFlagOption(args, i, '--workflow');
+    if (wfFlag) {
+      if ('error' in wfFlag) return { ok: false, stdout: '', stderr: wfFlag.error };
+      explicitWorkflowFlag = wfFlag.value;
+      i = wfFlag.nextIndex;
+      continue;
+    }
     const projectFlag = parseFlagOption(args, i, '--project');
     if (projectFlag) {
       if ('error' in projectFlag) return { ok: false, stdout: '', stderr: projectFlag.error };
@@ -1211,7 +1308,7 @@ async function handleFinish(
       return {
         ok: false,
         stdout: '',
-        stderr: `Unsupported option "${token}". Usage: specovo-bot finish [--branch <target-branch>] or specovo-bot finish --abandon [<workflow-slug>] [--project <project>]`,
+        stderr: `Unsupported option "${token}". Usage: specovo-bot finish [--branch <target-branch> | --no-merge | --abandon] [--workflow <slug>]`,
       };
     }
     if (!positionalSlug) {
@@ -1222,73 +1319,59 @@ async function handleFinish(
     return {
       ok: false,
       stdout: '',
-      stderr: `Unexpected extra argument "${token}". Usage: specovo-bot finish [--branch <target-branch>] or specovo-bot finish --abandon [<workflow-slug>] [--project <project>]`,
+      stderr: `Unexpected extra argument "${token}". Usage: specovo-bot finish [--branch <target-branch> | --no-merge | --abandon] [--workflow <slug>]`,
     };
   }
 
-  if (!isAbandon) {
-    if (requestedProject !== undefined || positionalSlug !== undefined) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr:
-          'Usage: specovo-bot finish [--branch <target-branch>] or specovo-bot finish --abandon [<workflow-slug>]',
-      };
-    }
-    if (claims.scope !== 'bound_group' || !claims.projectId) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr:
-          '`specovo-bot finish [--branch <target-branch>]` can only be run inside a bound project group workflow thread. Use `specovo-bot finish --abandon <workflow-slug> --project <project>` to abandon an unfinished workflow from Global Admin DM.',
-      };
-    }
-    if (!ctx.handlers.finishBoundWorkflow) {
-      return { ok: false, stdout: '', stderr: 'Workflow finalizer is unavailable.' };
-    }
-
-    const projectId = claims.projectId.trim();
-    const activeThreadWf = ctx.store
-      .listWorkflows(projectId)
-      .find((wf) => wf.threadId === claims.threadId && isActiveChangeStage(wf.stage));
-    if (!activeThreadWf) {
-      return {
-        ok: false,
-        stdout: '',
-        stderr: 'No active workflow is attached to this thread. Nothing to finish.',
-      };
-    }
-
-    const res = await ctx.handlers.finishBoundWorkflow({
-      projectId,
-      slug: activeThreadWf.slug,
-      chatId: claims.chatId,
-      threadId: claims.threadId,
-      senderId: claims.senderId,
-      ...(targetBranch ? { targetBranch } : {}),
-      ...(commitSha ? { commitSha } : {}),
-    });
-    if (!res.ok) {
-      return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
-    }
+  if (
+    explicitWorkflowFlag !== undefined &&
+    positionalSlug !== undefined &&
+    explicitWorkflowFlag !== positionalSlug
+  ) {
     return {
-      ok: true,
-      stdout: JSON.stringify({
-        ok: true,
-        workflow: res.slug,
-        stage: res.stage,
-        ...(res.targetBranch ? { targetBranch: res.targetBranch } : {}),
-        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
-      }),
+      ok: false,
+      stdout: '',
+      stderr: `Conflicting workflow slugs: --workflow "${explicitWorkflowFlag}" vs positional "${positionalSlug}". Pass --workflow <slug> once.`,
     };
   }
+  const requestedSlug = explicitWorkflowFlag ?? positionalSlug;
 
-  if (targetBranch !== undefined || commitSha !== undefined) {
+  if (isAbandon && noMerge) {
     return {
       ok: false,
       stdout: '',
       stderr:
-        '`--abandon` cannot be combined with `--branch` or `--commit`. Usage: specovo-bot finish --abandon [<workflow-slug>] [--project <project>]',
+        '`--abandon` and `--no-merge` are mutually exclusive. Use `--abandon` to discard work and delete the branch, or `--no-merge` to finish while preserving branch `specovo/<slug>`.',
+    };
+  }
+
+  if (noMerge && (targetBranch !== undefined || commitSha !== undefined)) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr:
+        '`--no-merge` cannot be combined with `--branch` or `--commit` (it closes the worktree while preserving `specovo/<slug>` unmerged).',
+    };
+  }
+
+  if (isAbandon && (targetBranch !== undefined || commitSha !== undefined)) {
+    return {
+      ok: false,
+      stdout: '',
+      stderr:
+        '`--abandon` cannot be combined with `--branch` or `--commit`. Usage: specovo-bot finish --abandon [--workflow <slug>]',
+    };
+  }
+
+  if (claims.scope === 'unbound_group') {
+    if (requestedProject !== undefined) {
+      return { ok: false, stdout: '', stderr: formatRejectedGroupProjectFlagError(claims) };
+    }
+    return {
+      ok: false,
+      stdout: '',
+      stderr:
+        '`specovo-bot finish` cannot run in an unbound Feishu group. Initialize the group first with `specovo-bot init <project> [--repo <git-url>]`.',
     };
   }
 
@@ -1298,21 +1381,114 @@ async function handleFinish(
   }
   const { project } = resolved;
 
-  let targetWf: WorkflowState | undefined;
-  if (positionalSlug !== undefined) {
-    if (!SAFE_IDENTIFIER_PATTERN.test(positionalSlug)) {
+  const callerIsGlobalAdmin = isGlobalAdmin(ctx.store, claims.senderId);
+  const callerMembership = resolveProjectMembership(project, claims.senderId);
+  const allowed = callerMembership !== null || callerIsGlobalAdmin;
+
+  if (!isAbandon) {
+    if (!ctx.handlers.finishBoundWorkflow) {
+      return { ok: false, stdout: '', stderr: 'Workflow finalizer is unavailable.' };
+    }
+
+    let targetWf: WorkflowState | undefined;
+    if (requestedSlug !== undefined) {
+      if (!SAFE_IDENTIFIER_PATTERN.test(requestedSlug)) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Invalid workflow slug "${requestedSlug}".`,
+        };
+      }
+      targetWf = ctx.store.getWorkflowState(project.name, requestedSlug);
+      if (!targetWf) {
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `Workflow "${requestedSlug}" was not found in project "${project.name}".`,
+        };
+      }
+    } else {
+      if (claims.scope !== 'bound_group') {
+        return {
+          ok: false,
+          stdout: '',
+          stderr:
+            'Direct Messages have no active thread workflow. Pass both `--project <project>` and `--workflow <slug>` (e.g. `specovo-bot finish [--no-merge | --branch <target-branch>] --project <project> --workflow <slug>`; run `specovo-bot status` to inspect workflows).',
+        };
+      }
+      const allWfs = ctx.store.listWorkflows(project.name);
+      targetWf = allWfs.find(
+        (wf) => wf.threadId === claims.threadId && isActiveChangeStage(wf.stage),
+      );
+      if (!targetWf) {
+        const recentFinishedInThread = [...allWfs]
+          .filter((wf) => wf.threadId === claims.threadId && wf.stage === 'finished')
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+        const hint = recentFinishedInThread
+          ? ` Hint: this thread's previous workflow "${recentFinishedInThread.slug}" is in "finished" (branch preserved) — pass \`--workflow ${recentFinishedInThread.slug}\` if you merged it and want to mark it merged.`
+          : '';
+        return {
+          ok: false,
+          stdout: '',
+          stderr: `No active workflow is attached to this thread. Pass \`--workflow <slug>\` to finish a specific workflow (run \`specovo-bot status\` to inspect workflows).${hint}`,
+        };
+      }
+    }
+
+    if (!allowed) {
       return {
         ok: false,
         stdout: '',
-        stderr: `Invalid workflow slug "${positionalSlug}".`,
+        stderr: `Permission denied: only project group members or a Global Admin can finish workflow "${targetWf.slug}".`,
       };
     }
-    targetWf = ctx.store.getWorkflowState(project.name, positionalSlug);
+
+    const crossThread =
+      claims.scope !== 'bound_group' || targetWf.threadId !== claims.threadId;
+    const res = await ctx.handlers.finishBoundWorkflow({
+      projectId: project.name,
+      slug: targetWf.slug,
+      chatId: project.chatId || claims.chatId,
+      threadId: targetWf.threadId,
+      senderId: claims.senderId,
+      ...(targetBranch ? { targetBranch } : {}),
+      ...(commitSha ? { commitSha } : {}),
+      ...(noMerge ? { noMerge: true } : {}),
+      ...(callerIsGlobalAdmin ? { allowGlobalAdmin: true } : {}),
+    });
+    if (!res.ok) {
+      return { ok: false, stdout: '', stderr: sanitizeFeishuErrorMessage(res.reason) };
+    }
+    return {
+      ok: true,
+      stdout: JSON.stringify({
+        ok: true,
+        ...(crossThread ? { project: project.name } : {}),
+        workflow: res.slug,
+        stage: res.stage,
+        ...(res.stage === 'finished' && res.branch ? { branch: res.branch } : {}),
+        ...(res.stage !== 'finished' && res.targetBranch ? { targetBranch: res.targetBranch } : {}),
+        ...(res.commitSha ? { commitSha: res.commitSha } : {}),
+        ...(crossThread ? { crossThread: true } : {}),
+      }),
+    };
+  }
+
+  let targetWf: WorkflowState | undefined;
+  if (requestedSlug !== undefined) {
+    if (!SAFE_IDENTIFIER_PATTERN.test(requestedSlug)) {
+      return {
+        ok: false,
+        stdout: '',
+        stderr: `Invalid workflow slug "${requestedSlug}".`,
+      };
+    }
+    targetWf = ctx.store.getWorkflowState(project.name, requestedSlug);
     if (!targetWf) {
       return {
         ok: false,
         stdout: '',
-        stderr: `Workflow "${positionalSlug}" was not found in project "${project.name}".`,
+        stderr: `Workflow "${requestedSlug}" was not found in project "${project.name}".`,
       };
     }
     if (!isActiveChangeStage(targetWf.stage)) {
@@ -1328,7 +1504,7 @@ async function handleFinish(
         ok: false,
         stdout: '',
         stderr:
-          'Specify `<workflow-slug> --project <project>` when running `specovo-bot finish --abandon` from DM.',
+          'Direct Messages have no active thread workflow. Pass both `--project <project>` and `--workflow <slug>` (e.g. `specovo-bot finish --abandon --project <project> --workflow <slug>`; run `specovo-bot status` to list projects and active workflows).',
       };
     }
     targetWf = ctx.store
@@ -1339,14 +1515,11 @@ async function handleFinish(
         ok: false,
         stdout: '',
         stderr:
-          "No active workflow is attached to this thread. Pass <workflow-slug> to abandon another thread's unfinished workflow.",
+          'No active workflow is attached to this thread. Pass `--workflow <slug>` to abandon a specific unfinished workflow in this project (run `specovo-bot status` to list active workflows).',
       };
     }
   }
 
-  const callerIsGlobalAdmin = isGlobalAdmin(ctx.store, claims.senderId);
-  const callerMembership = resolveProjectMembership(project, claims.senderId);
-  const allowed = callerMembership !== null || callerIsGlobalAdmin;
   if (!allowed) {
     return {
       ok: false,
@@ -1391,7 +1564,7 @@ export async function executeBotControlCommand(
 ): Promise<BotControlExecResult> {
   const [cmd, ...rest] = argv;
   if (!cmd || isHelpFlag(cmd) || rest.some((arg) => arg === '--help' || arg === '-h')) {
-    return { ok: true, stdout: SPECOVO_BOT_USAGE };
+    return { ok: true, stdout: formatSpecovoBotUsage(claims.scope) };
   }
   try {
     if (cmd === 'status') {

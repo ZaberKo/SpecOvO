@@ -257,6 +257,7 @@ export function createDaemonWorkflowHandlers(
     });
 
     const startingWorkflowThreads = new Set<string>();
+    const startingWorkflowSlugs = new Set<string>();
     const botControl = new BotControlServer({
       store: ctx.store,
       configPanel,
@@ -288,7 +289,15 @@ export function createDaemonWorkflowHandlers(
               'A workflow change is already being initialized for this thread. Wait for it to finish before starting another.',
           };
         }
+        const slugLockKey = `${req.projectId}:${req.slug}`;
+        if (startingWorkflowSlugs.has(slugLockKey)) {
+          return {
+            ok: false,
+            reason: `Workflow slug "${req.slug}" is already being initialized in project "${req.projectId}". Choose a different semantic slug.`,
+          };
+        }
         startingWorkflowThreads.add(threadLockKey);
+        startingWorkflowSlugs.add(slugLockKey);
         try {
           const activeThreadChange = ctx.store
             .listValidWorkflows(req.projectId)
@@ -299,12 +308,12 @@ export function createDaemonWorkflowHandlers(
               reason: `This thread already has an active workflow ("${activeThreadChange.slug}", stage: ${activeThreadChange.stage}). Continue that workflow here or start a new top-level thread for a separate workflow.`,
             };
           }
-          if (ctx.store.listWorkflowSlugs(req.projectId).includes(req.slug)) {
-            return {
-              ok: false,
-              reason: `Workflow slug "${req.slug}" already exists in project "${req.projectId}". Choose a different semantic slug.`,
-            };
-          }
+          const project = ctx.store.readProjectConfig(req.projectId);
+          await runtimeRef.worktreeManager.assertWorkflowSlugAvailable({
+            project,
+            slug: req.slug,
+            ...(req.baseRef ? { baseRef: req.baseRef } : {}),
+          });
           const started = await runtimeRef.gate.startWorkflowIntake({
             projectId: req.projectId,
             slug: req.slug,
@@ -331,8 +340,11 @@ export function createDaemonWorkflowHandlers(
             ...(started.codeBaseRef ? { codeBaseRef: started.codeBaseRef } : {}),
             ...(started.codeTargetBranch ? { codeTargetBranch: started.codeTargetBranch } : {}),
           };
+        } catch (error) {
+          return { ok: false, reason: describeError(error) };
         } finally {
           startingWorkflowThreads.delete(threadLockKey);
+          startingWorkflowSlugs.delete(slugLockKey);
         }
       },
       finishBoundWorkflow: async (req) => {
@@ -346,11 +358,15 @@ export function createDaemonWorkflowHandlers(
             operatorId: req.senderId,
             ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
             ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+            ...(req.noMerge ? { noMerge: true } : {}),
+            ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
           });
+          const resultStage = finished.stage === 'finished' ? 'finished' : 'merged';
           return {
             ok: true,
             slug: finished.slug,
-            stage: 'merged',
+            stage: resultStage,
+            ...(finished.branch ? { branch: finished.branch } : {}),
             ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
             ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
           };

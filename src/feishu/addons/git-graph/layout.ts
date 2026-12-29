@@ -142,7 +142,12 @@ export function isNeedsDecisionStage(stage: GitGraphWorkflowStage): boolean {
 }
 
 export function isHistoryStage(stage: GitGraphWorkflowStage): boolean {
-  return stage === 'merged' || stage === 'abandoned' || stage === 'reverted';
+  return (
+    stage === 'merged' ||
+    stage === 'finished' ||
+    stage === 'abandoned' ||
+    stage === 'reverted'
+  );
 }
 
 function parseTimestampMs(iso: string | undefined): number {
@@ -375,6 +380,9 @@ function resolveSemanticLaneColor(row: GraphRow): number {
     }
     if (wf.stage === 'merged') {
       return 1;
+    }
+    if (wf.stage === 'finished') {
+      return 6;
     }
     if (wf.stage === 'reverted' || wf.stage === 'abandoned') {
       return 7;

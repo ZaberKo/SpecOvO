@@ -62,6 +62,7 @@ export type ChangeLifecycleStage =
   | 'outcome_review'
   | 'merging'
   | 'merged'
+  | 'finished'
   | 'abandoned'
   | 'reverted'
   | 'blocked';

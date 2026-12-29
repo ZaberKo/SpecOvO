@@ -515,13 +515,21 @@ exit 1
     );
     expect(devVerifyMd).toContain('$SPECOVO_ARTIFACTS_DIR/<workflow-slug>/reviewer-report-r<N>.md');
 
-    // Verify decoupled post-Acceptance `spec-sync` commit -> user merge confirmation gate
+    // Verify decoupled post-Acceptance `spec-sync` commit -> user closeout confirmation gate (`Merged` vs. `--no-merge` `Finished`)
     const specSyncMd = await fs.readFile(
       path.resolve(process.cwd(), 'skills/workflow/spec-sync/SKILL.md'),
       'utf8',
     );
-    expect(specSyncMd).toContain('Explicit Merge Confirmation Gate');
+    expect(specSyncMd).toContain('Explicit Closeout Confirmation Gate');
     expect(specSyncMd).toContain('ask the user whether to merge back into `<target-branch>`');
+    expect(specSyncMd).toContain('specovo-bot finish --no-merge');
+
+    const feishuControlMd = await fs.readFile(
+      path.resolve(process.cwd(), 'skills/workflow/feishu-control/SKILL.md'),
+      'utf8',
+    );
+    expect(feishuControlMd).toContain('`--project <project>` is `Global Admin` DM ONLY');
+    expect(feishuControlMd).toContain('specovo-bot finish --no-merge [--workflow <slug>]');
 
     const acceptanceWake = buildApprovalVerifiedWakePrompt({
       phase: 'acceptance',

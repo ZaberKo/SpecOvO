@@ -122,7 +122,7 @@ export const I18N: Record<UiLocale, CopyStrings> = {
     boardActive: 'Active',
     boardHistory: 'History',
     boardActiveEmpty: 'No active workflows in progress.',
-    boardHistoryEmpty: 'No merged, abandoned, or reverted workflows yet.',
+    boardHistoryEmpty: 'No merged, finished, abandoned, or reverted workflows yet.',
     commitsCount: (n) => (n === 1 ? '1 commit' : `${n} commits`),
     dirtyFiles: (n) => `${n} dirty`,
     fastForward: 'Fast-Forward Ready',
@@ -214,7 +214,7 @@ export const I18N: Record<UiLocale, CopyStrings> = {
     boardActive: '进行中',
     boardHistory: '历史归档',
     boardActiveEmpty: '当前没有进行中的工作流。',
-    boardHistoryEmpty: '暂无已合入、已废弃或已回滚的工作流。',
+    boardHistoryEmpty: '暂无已合入、已结项、已废弃或已回滚的工作流。',
     commitsCount: (n) => `${n} 个提交`,
     dirtyFiles: (n) => `${n} 未提交`,
     fastForward: '可快进合并',
@@ -314,6 +314,7 @@ const ZH_STAGE_BY_RAW_LABEL: Record<string, string> = {
   syncing: '同步归档',
   merging: '同步归档',
   merged: '已合入',
+  finished: '已结项',
   abandoned: '已废弃',
   reverted: '已回滚',
   blocked: '已阻塞',
@@ -328,6 +329,7 @@ const ZH_STAGE_BY_ENUM: Record<GitGraphWorkflowStage, string> = {
   outcome_review: '待验收',
   merging: '同步归档',
   merged: '已合入',
+  finished: '已结项',
   abandoned: '已废弃',
   reverted: '已回滚',
   blocked: '已阻塞',
@@ -367,6 +369,7 @@ export function stagePillTone(stage: GitGraphWorkflowStage): PillTone {
       return 'amber';
     case 'coding':
     case 'merging':
+    case 'finished':
       return 'blue';
     case 'verifying':
       return 'violet';

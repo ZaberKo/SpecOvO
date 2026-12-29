@@ -115,10 +115,11 @@ describe('Task 1.1: cross-layer primitives and public seams', () => {
   });
 
   it('exports terminal workflow stages, binary discovery, and Herdr integration parsing', async () => {
-    expect(TERMINAL_TASK_STAGES).toEqual(['merged', 'abandoned', 'reverted']);
+    expect(TERMINAL_TASK_STAGES).toEqual(['merged', 'finished', 'abandoned', 'reverted']);
     expect(isActiveChangeStage('coding')).toBe(true);
     expect(isActiveChangeStage('blocked')).toBe(true);
     expect(isActiveChangeStage('merged')).toBe(false);
+    expect(isActiveChangeStage('finished')).toBe(false);
     expect(isActiveChangeStage('abandoned')).toBe(false);
     expect(isActiveChangeStage('reverted')).toBe(false);
 

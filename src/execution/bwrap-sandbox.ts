@@ -407,6 +407,9 @@ export class BwrapSandbox {
       discoveredSecretEnvVars.add('SPECOVO_BOT_SOCK');
       discoveredSecretEnvVars.add('SPECOVO_BOT_TOKEN');
     }
+    if (options.extraEnv?.SPECOVO_WORKFLOW_SLUG === undefined) {
+      discoveredSecretEnvVars.add('SPECOVO_WORKFLOW_SLUG');
+    }
 
     // Strip any ambient parent-shell Herdr env vars unless explicitly passed via `extraEnv`.
     for (const ambientKey of AMBIENT_HERDR_ENV_VARS) {
@@ -431,6 +434,9 @@ export class BwrapSandbox {
 
     if (projectArtifactsDir && options.extraEnv?.SPECOVO_ARTIFACTS_DIR === undefined) {
       env.SPECOVO_ARTIFACTS_DIR = projectArtifactsDir;
+    }
+    if (task?.slug && options.extraEnv?.SPECOVO_WORKFLOW_SLUG === undefined) {
+      env.SPECOVO_WORKFLOW_SLUG = task.slug;
     }
     if (callerRole !== 'orchestrator' && options.extraEnv?.SPECOVO_SKILLS_DIR === undefined) {
       env.SPECOVO_SKILLS_DIR = paths.developmentSkillsDir;

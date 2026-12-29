@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import net from 'node:net';
 import {
-  SPECOVO_BOT_USAGE,
+  formatSpecovoBotUsage,
   isHelpFlag,
   parseStageArgs,
+  peekTurnTokenScope,
   type ControlSocketResponse,
 } from '../workflow/bot-control/protocol.js';
 
@@ -14,7 +15,8 @@ async function main(): Promise<void> {
     argv.includes('--help') ||
     argv.includes('-h')
   ) {
-    process.stdout.write(`${SPECOVO_BOT_USAGE}\n`);
+    const scope = peekTurnTokenScope(process.env.SPECOVO_BOT_TOKEN);
+    process.stdout.write(`${formatSpecovoBotUsage(scope)}\n`);
     process.exit(0);
   }
 
@@ -40,6 +42,7 @@ async function main(): Promise<void> {
       command: 'stage',
       stage: parsedStage.stage,
       ...(parsedStage.note !== undefined ? { note: parsedStage.note } : {}),
+      ...(parsedStage.workflow !== undefined ? { workflow: parsedStage.workflow } : {}),
     };
   }
 

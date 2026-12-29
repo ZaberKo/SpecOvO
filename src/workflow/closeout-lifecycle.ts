@@ -3,7 +3,9 @@ import {
   KeyedAsyncMutex,
   getRefSha,
   getSymbolicHeadBranch,
+  isGitRepository,
   resolveSpecTreeRoot,
+  runGit,
   type SingleRepoMerger,
   type SingleWorktreeManager,
 } from '../execution/index.js';
@@ -99,12 +101,87 @@ export class CloseoutLifecycleManager {
     }
   }
 
+  private async isWorkflowLandedOnTarget(params: {
+    readonly repoPath: string;
+    readonly slug: string;
+    readonly workflowTipSha: string;
+    readonly targetCheckSha: string;
+  }): Promise<boolean> {
+    const { repoPath, slug, workflowTipSha, targetCheckSha } = params;
+    if (workflowTipSha === targetCheckSha) {
+      return true;
+    }
+
+    // 1. Standard `--no-ff` merge commit or fast-forward ancestry.
+    const ancRes = await runGit(
+      repoPath,
+      ['merge-base', '--is-ancestor', workflowTipSha, targetCheckSha],
+      { allowFailure: true },
+    );
+    if (ancRes.exitCode === 0) {
+      return true;
+    }
+
+    // 2. Rebase / cherry-pick equivalence (`git cherry <target> <tip>` has zero `+` unapplied commits).
+    const cherryRes = await runGit(
+      repoPath,
+      ['cherry', targetCheckSha, workflowTipSha],
+      { allowFailure: true },
+    );
+    if (cherryRes.exitCode === 0) {
+      const lines = cherryRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (lines.length > 0 && !lines.some((line) => line.startsWith('+'))) {
+        return true;
+      }
+    }
+
+    // 3. `--squash` merge equivalence: matching root tree SHA or archived `spec/changes/archive/*-<slug>` on target.
+    const [tipTreeRes, targetTreeRes] = await Promise.all([
+      runGit(repoPath, ['rev-parse', `${workflowTipSha}^{tree}`], { allowFailure: true }),
+      runGit(repoPath, ['rev-parse', `${targetCheckSha}^{tree}`], { allowFailure: true }),
+    ]);
+    if (
+      tipTreeRes.exitCode === 0 &&
+      targetTreeRes.exitCode === 0 &&
+      tipTreeRes.stdout.trim().length > 0 &&
+      tipTreeRes.stdout.trim() === targetTreeRes.stdout.trim()
+    ) {
+      return true;
+    }
+
+    const archiveTree = await runGit(
+      repoPath,
+      ['ls-tree', '--name-only', `${targetCheckSha}:spec/changes/archive`],
+      { allowFailure: true },
+    );
+    if (archiveTree.exitCode === 0 && archiveTree.stdout) {
+      const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const datedArchivePattern = new RegExp(
+        `^\\d{4}-\\d{2}-\\d{2}-${escapedSlug}(?:-\\d+)?$`,
+      );
+      const hasArchivedChange = archiveTree.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .some((name) => name === slug || datedArchivePattern.test(name));
+      if (hasArchivedChange) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   public async finishWorkflow(input: {
     projectId: string;
     slug: string;
     operatorId: string;
     targetBranch?: string;
     commitSha?: string;
+    noMerge?: boolean;
+    allowGlobalAdmin?: boolean;
   }): Promise<WorkflowState> {
     assertSafeIdentifier(input.projectId, 'projectId');
     assertSafeIdentifier(input.slug, 'slug');
@@ -113,7 +190,26 @@ export class CloseoutLifecycleManager {
       const project = this.deps.store.readProjectConfig(input.projectId);
       const task = this.deps.store.readWorkflowState(project.name, input.slug);
 
-      if (!isActiveChangeStage(task.stage)) {
+      if (input.allowGlobalAdmin) {
+        if (!input.operatorId.trim()) {
+          throw new WorkflowError(
+            'UNAUTHORIZED_OPERATOR',
+            `Operator "${input.operatorId}" is not authorized to finish "${task.slug}".`,
+          );
+        }
+      } else {
+        this.assertAuthorizedProjectMember(project, input.operatorId, input.slug);
+      }
+
+      const isNoMerge = input.noMerge === true;
+      if (isNoMerge) {
+        if (!isActiveChangeStage(task.stage)) {
+          throw new WorkflowError(
+            'INVALID_STAGE',
+            `Workflow "${input.slug}" is already "${task.stage}" and cannot be finished with --no-merge.`,
+          );
+        }
+      } else if (!isActiveChangeStage(task.stage) && task.stage !== 'finished') {
         throw new WorkflowError(
           'INVALID_STAGE',
           `Workflow "${input.slug}" is already "${task.stage}" and cannot be finished again.`,
@@ -124,6 +220,22 @@ export class CloseoutLifecycleManager {
         project.name,
         input.slug,
       );
+      const workflowBranch =
+        task.branch?.trim() || this.deps.worktreeManager.getBranchName(input.slug);
+      const hasLiveWorktree = await isGitRepository(worktreePath);
+
+      if (hasLiveWorktree) {
+        const wtStatus = await runGit(worktreePath, ['status', '--porcelain'], {
+          allowFailure: true,
+        });
+        if (wtStatus.exitCode === 0 && wtStatus.stdout.trim().length > 0) {
+          throw new WorkflowError(
+            'INVALID_STAGE',
+            `Worktree for workflow "${input.slug}" has uncommitted changes. Commit your changes inside the worktree first (or run "specovo-bot finish --abandon" to discard them).`,
+          );
+        }
+      }
+
       const tasksMdInfo = await readWorkflowTasksMarkdown(
         project.repoPath,
         worktreePath,
@@ -135,19 +247,152 @@ export class CloseoutLifecycleManager {
         : [];
       const isZeroCode = checklist.length === 0 && !hadTasksMd;
 
+      const workflowTipSha =
+        (hasLiveWorktree ? await getRefSha(worktreePath, 'HEAD') : null) ||
+        (await getRefSha(project.repoPath, `refs/heads/${workflowBranch}`)) ||
+        task.codeCommitSha?.trim() ||
+        undefined;
+
+      if (isNoMerge) {
+        this.deps.progressLifecycle.stopTasksPolling(project.name, input.slug);
+        await this.deps.orchestrator.stopWorkflowSubagents(project.name, task.threadId);
+        await this.deps.herdrLifecycle.stopTaskHerdrController(
+          project.name,
+          input.slug,
+          task.threadId,
+        );
+
+        await this.deps.worktreeManager.teardownWorktree({
+          project,
+          slug: input.slug,
+          deleteBranch: false,
+          preserveBranch: true,
+        });
+
+        await this.deps.orchestrator.detachWorkflowFromThread(
+          project.name,
+          task.threadId,
+          input.slug,
+        );
+        await this.deps.approvalLifecycle.lockOpenApprovalCards(
+          project.name,
+          input.slug,
+          'Closed — workflow finished',
+          { previousTask: task },
+        );
+        this.deps.approvalLifecycle.dropApprovalSessions(project.name, input.slug, {
+          pruneRoundHistory: true,
+        });
+
+        const nowIso = this.deps.now().toISOString();
+        const finishedTask = this.deps.store.updateWorkflowState(
+          project.name,
+          input.slug,
+          (current) => ({
+            ...current,
+            stage: 'finished',
+            branch: workflowBranch,
+            ...(workflowTipSha ? { codeCommitSha: workflowTipSha } : {}),
+            updatedAt: nowIso,
+          }),
+        );
+
+        try {
+          await this.deps.progressLifecycle.updateProgressCard(project.name, input.slug, {
+            stage: 'finished',
+            branch: workflowBranch,
+            ...(workflowTipSha ? { codeCommitSha: workflowTipSha } : {}),
+            currentAction: undefined,
+            reworkRound: undefined,
+            pendingAbandonConfirm: false,
+            ...(checklist.length > 0 ? { checklist } : {}),
+            ...(isZeroCode ? { isZeroCode: true } : {}),
+          });
+        } catch (err) {
+          this.deps.logger.warn('Progress card update failed during finishWorkflow (--no-merge)', {
+            projectId: project.name,
+            slug: input.slug,
+            error: errorMessage(err),
+          });
+        }
+
+        await this.deps.progressLifecycle.unpinAndPruneTerminalCard(
+          project.name,
+          input.slug,
+          finishedTask.progressMessageId?.trim() || finishedTask.progressCardMessageId?.trim(),
+        );
+        this.deps.pruneTerminalAnchors(project.name, input.slug, finishedTask.threadId);
+
+        await this.deps.syncTaskOutbound(project.name, input.slug);
+        await this.postMergedDeliveryBroadcast({
+          project,
+          task: finishedTask,
+          mode: 'finished',
+          branch: workflowBranch,
+          ...(workflowTipSha ? { codeCommitSha: workflowTipSha } : {}),
+        });
+
+        return finishedTask;
+      }
+
       const resolvedTargetBranch =
         input.targetBranch?.trim() ||
         task.codeTargetBranch?.trim() ||
         (await getSymbolicHeadBranch(project.repoPath)) ||
         undefined;
 
+      const explicitCommitSha = input.commitSha?.trim()
+        ? await getRefSha(project.repoPath, input.commitSha.trim())
+        : null;
+      if (input.commitSha?.trim() && !explicitCommitSha) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          `Commit "${input.commitSha.trim()}" was not found in project "${project.name}".`,
+        );
+      }
+
+      const targetBranchHeadSha = resolvedTargetBranch
+        ? await getRefSha(project.repoPath, `refs/heads/${resolvedTargetBranch}`)
+        : null;
+      if (input.targetBranch?.trim() && !targetBranchHeadSha) {
+        throw new WorkflowError(
+          'INVALID_STAGE',
+          `Target branch "${input.targetBranch.trim()}" does not exist in project "${project.name}". Merge "${workflowBranch}" onto "${input.targetBranch.trim()}" first, or pass --no-merge to close out while preserving "${workflowBranch}".`,
+        );
+      }
+
       const resolvedCommitSha =
-        input.commitSha?.trim() ||
-        (resolvedTargetBranch
-          ? await getRefSha(project.repoPath, `refs/heads/${resolvedTargetBranch}`)
-          : null) ||
+        explicitCommitSha ||
+        targetBranchHeadSha ||
         (await getRefSha(project.repoPath, 'HEAD')) ||
         undefined;
+
+      const targetCheckSha = targetBranchHeadSha || resolvedCommitSha;
+      if (
+        (await isGitRepository(project.repoPath)) &&
+        workflowTipSha &&
+        targetCheckSha
+      ) {
+        const landed = await this.isWorkflowLandedOnTarget({
+          repoPath: project.repoPath,
+          slug: input.slug,
+          workflowTipSha,
+          targetCheckSha,
+        });
+        const upgradingUnmergedWithoutProgress =
+          task.stage === 'finished' &&
+          Boolean(task.codeBaseSha?.trim()) &&
+          workflowTipSha !== task.codeBaseSha?.trim() &&
+          !landed;
+        if (!landed || upgradingUnmergedWithoutProgress) {
+          const targetLabel = resolvedTargetBranch ?? targetCheckSha.slice(0, 7);
+          const branchFlagHint = resolvedTargetBranch ? ` --branch ${resolvedTargetBranch}` : '';
+          throw new WorkflowError(
+            'INVALID_STAGE',
+            `Branch "${workflowBranch}" (${workflowTipSha.slice(0, 7)}) has not been merged into "${targetLabel}" yet. Merge "${workflowBranch}" into "${targetLabel}" first and re-run "specovo-bot finish${branchFlagHint}", or pass "--no-merge" to close out while preserving "${workflowBranch}".`,
+          );
+        }
+      }
 
       let specDocUrl: string | undefined;
       try {
@@ -270,11 +515,14 @@ export class CloseoutLifecycleManager {
   public async postMergedDeliveryBroadcast(params: {
     readonly project: ProjectConfig;
     readonly task: WorkflowState;
+    readonly mode?: 'merged' | 'finished';
+    readonly branch?: string;
     readonly targetBranch?: string;
     readonly codeCommitSha?: string;
     readonly specDocUrl?: string;
   }): Promise<void> {
     const { project, task } = params;
+    const mode = params.mode ?? 'merged';
     const chatId = project.chatId?.trim();
     if (!chatId) {
       return;
@@ -297,7 +545,9 @@ export class CloseoutLifecycleManager {
 
       const card = buildMergedDeliveryCard({
         slug: task.slug,
+        mode,
         ...(task.title ? { title: task.title } : {}),
+        ...(params.branch ? { branch: params.branch } : {}),
         ...(params.targetBranch ? { targetBranch: params.targetBranch } : {}),
         ...(params.codeCommitSha ? { codeCommitSha: params.codeCommitSha } : {}),
         ...(requesterLabel ? { requesterLabel } : {}),
@@ -356,10 +606,13 @@ export class CloseoutLifecycleManager {
             task.title?.trim() && task.title.trim() !== task.slug
               ? task.title.trim()
               : '';
+          const headingLabel = mode === 'finished' ? 'Finished' : 'Merged';
           const summaryLines: string[] = [
-            `### Merged · \`${task.slug}\`${distinctTitle ? ` — ${distinctTitle}` : ''}`,
+            `### ${headingLabel} · \`${task.slug}\`${distinctTitle ? ` — ${distinctTitle}` : ''}`,
           ];
-          if (params.targetBranch) {
+          if (mode === 'finished' && params.branch) {
+            summaryLines.push(`- Branch: \`${params.branch}\``);
+          } else if (params.targetBranch) {
             summaryLines.push(`- Target branch: \`${params.targetBranch}\``);
           }
           if (params.codeCommitSha) {

@@ -8,7 +8,7 @@ import { sanitizeFeishuErrorMessage } from '../../feishu/safe-error.js';
 import { assertPathWithinBoundary } from '../../storage/paths.js';
 import type { BotControlExecResult, BotTurnTokenPayload } from './protocol.js';
 
-const TURN_TOKEN_TTL_MS = 15 * 60_000;
+const TURN_TOKEN_TTL_MS = 12 * 60 * 60_000;
 const SUN_PATH_SAFE_MAX_BYTES = 100;
 
 export function resolveInternalSpecovoBotBinDir(): string {

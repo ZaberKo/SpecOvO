@@ -19,7 +19,9 @@ import {
 import {
   assertValidCardV2Schema,
   buildConfigCard,
+  buildMergedDeliveryCard,
   buildProjectDashboardCard,
+  buildThreadProgressCard,
   CONFIG_CARD_ACTIONS,
   ConfigPanelController,
   countCardKitTagNodes,
@@ -2982,14 +2984,13 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     try {
       const binPath = path.join(resolveInternalSpecovoBotBinDir(), "specovo-bot");
 
-      // 1. `--help` lists all 6 flat commands including `stage` and unified `finish` / `finish --abandon`
+      // 1. `--help` outside a turn lists all 6 flat commands; inside `bound_group` hides `--project` and `init`
       const helpRes = await execFileAsync(binPath, ["--help"]);
-      expect(helpRes.stdout).toContain("stage <grill|plan|apply|verify|sync>");
-      expect(helpRes.stdout).toContain("finish [--branch <target-branch>]");
-      expect(helpRes.stdout).toContain("finish --abandon [<workflow-slug>] [--project <project>]");
+      expect(helpRes.stdout).toContain("stage <grill|plan|apply|verify|sync> [--note \"<short-status>\"] [--workflow <slug>]");
+      expect(helpRes.stdout).toContain("finish [--branch <target-branch> | --no-merge | --abandon] [--workflow <slug>] [--project <project>]");
       expect(helpRes.stdout).not.toContain("--commit");
 
-      // 2. All 5 stage verbs map accurately over the real Unix control socket with optional `--note`
+      // 2. All 5 stage verbs map accurately over the real Unix control socket with optional `--note` & `--workflow`
       const boundEnv = {
         ...process.env,
         ...botControl.buildOrchestratorTurnEnv({
@@ -3002,6 +3003,11 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
           messageId: "om_msg_stage",
         }),
       };
+
+      const boundHelpRes = await execFileAsync(binPath, ["--help"], { env: boundEnv });
+      expect(boundHelpRes.stdout).toContain("finish --no-merge [--workflow <slug>]");
+      expect(boundHelpRes.stdout).not.toContain("--project <project>");
+      expect(boundHelpRes.stdout).not.toContain("init <project>");
 
       const expectedPairs = [
         ["grill", "intake", "Clarifying scope"],
@@ -3046,6 +3052,18 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
         stageVerb: "apply",
         workflowStage: "coding",
         note: "Running Coder in Herdr",
+      });
+
+      const explicitWfStageRes = await execFileAsync(
+        binPath,
+        ["stage", "apply", "--workflow", "nested-stream", "--note", "Explicit slug"],
+        { env: boundEnv },
+      );
+      expect(JSON.parse(explicitWfStageRes.stdout)).toMatchObject({
+        ok: true,
+        workflow: "nested-stream",
+        stageVerb: "apply",
+        workflowStage: "coding",
       });
 
       // 3. Invalid / missing stage verbs fail cleanly
@@ -3428,5 +3446,85 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(fastFailResp.toast?.type).toBe("error");
     expect(fastFailResp.toast?.content).toContain("Failed to open Project Config");
     expect(fastFailResp.toast?.content).not.toContain("/home/secret/path");
+  });
+
+  it("renders Finished (--no-merge, branch preserved) across ProjectDashboardCard, ThreadProgressCard, and MergedDeliveryCard without exposing [ Revert ]", () => {
+    const finishedTask = makeTask({
+      slug: "feat-kept-branch",
+      title: "Keep Branch Feature",
+      stage: "finished",
+      branch: "specovo/feat-kept-branch",
+      codeBaseRef: "dev",
+      codeTargetBranch: "dev",
+      codeCommitSha: "abc1234567890def",
+    });
+    const mergedTask = makeTask({
+      slug: "feat-merged-branch",
+      title: "Merged Feature",
+      stage: "merged",
+      branch: "specovo/feat-merged-branch",
+      codeBaseRef: "dev",
+      codeTargetBranch: "dev",
+      codeCommitSha: "def9876543210abc",
+    });
+
+    const demoProject = {
+      name: "demo-app",
+      repoPath: "/tmp/demo-app",
+      chatId: "oc_demo",
+      initialized: true,
+      maintainers: ["ou_maint_a"],
+      members: ["ou_member_1"],
+    };
+
+    const dashFinishedOnly = buildProjectDashboardCard({
+      project: demoProject,
+      tasks: [finishedTask],
+      tab: "history",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+    });
+    const dashFinishedJson = JSON.stringify(dashFinishedOnly);
+    expect(dashFinishedJson).toContain("<text_tag color='turquoise'>Finished</text_tag>");
+    expect(dashFinishedJson).not.toContain(DASHBOARD_CARD_ACTIONS.BEGIN_REVERT);
+
+    const dashWithMerged = buildProjectDashboardCard({
+      project: demoProject,
+      tasks: [finishedTask, mergedTask],
+      tab: "history",
+      page: 1,
+      webOrigin: "https://feishu.cn",
+    });
+    expect(JSON.stringify(dashWithMerged)).toContain(DASHBOARD_CARD_ACTIONS.BEGIN_REVERT);
+
+    const progressFinished = buildThreadProgressCard({
+      projectId: "demo-app",
+      taskSlug: "feat-kept-branch",
+      title: "Keep Branch Feature",
+      requesterId: "ou_member_1",
+      requesterLabel: "Zaber",
+      stage: "finished",
+      branch: "specovo/feat-kept-branch",
+      codeCommitSha: "abc1234567890def",
+      checklist: [{ id: "1.1", label: "Implement feature", completed: true }],
+    });
+    const progressFinishedJson = JSON.stringify(progressFinished);
+    expect(progressFinishedJson).toContain("<text_tag color='turquoise'>Finished</text_tag>");
+    expect(progressFinishedJson).toContain("branch `specovo/feat-kept-branch` @ `abc1234`");
+    expect(progressFinishedJson).toContain("Sync (Branch Preserved)");
+    expect(progressFinishedJson).not.toContain("progress.abandon_and_close");
+
+    const broadcastFinished = buildMergedDeliveryCard({
+      slug: "feat-kept-branch",
+      mode: "finished",
+      title: "Keep Branch Feature",
+      branch: "specovo/feat-kept-branch",
+      codeCommitSha: "abc1234567890def",
+      requesterLabel: "Zaber",
+    });
+    const broadcastFinishedJson = JSON.stringify(broadcastFinished);
+    expect(broadcastFinished.config?.summary?.content).toBe("Finished: Keep Branch Feature");
+    expect(broadcastFinishedJson).toContain("<text_tag color='turquoise'>Finished</text_tag>");
+    expect(broadcastFinishedJson).toContain("`specovo/feat-kept-branch` · `abc1234` · Zaber");
   });
 });

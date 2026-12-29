@@ -341,6 +341,7 @@ export const WORKFLOW_STAGES = [
   'outcome_review',
   'merging',
   'merged',
+  'finished',
   'abandoned',
   'reverted',
   'blocked',
@@ -355,6 +356,7 @@ export const WorkflowStageSchema = Type.Union([
   Type.Literal('outcome_review'),
   Type.Literal('merging'),
   Type.Literal('merged'),
+  Type.Literal('finished'),
   Type.Literal('abandoned'),
   Type.Literal('reverted'),
   Type.Literal('blocked'),
@@ -364,6 +366,7 @@ export type WorkflowStage = Static<typeof WorkflowStageSchema>;
 /** Workflow stages that have reached terminal closeout and no longer hold active worktrees or sessions. */
 export const TERMINAL_TASK_STAGES = [
   'merged',
+  'finished',
   'abandoned',
   'reverted',
 ] as const;

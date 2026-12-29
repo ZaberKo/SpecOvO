@@ -123,6 +123,7 @@
 
   function handleSelectItem(item: SelectedItem, trigger: HTMLElement): void {
     if (dialogEl?.open && isSameSelectedItem(selectedItem, item)) {
+      selectedItem = null;
       dialogEl.close();
       return;
     }

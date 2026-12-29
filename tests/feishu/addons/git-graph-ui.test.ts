@@ -437,6 +437,36 @@ describe('Git Graph Add-on static security & bundle invariants', () => {
       "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'",
     );
     expect(distHtml).toContain('<meta name="color-scheme" content="light dark"');
+
+    // Verify `finished` (`--no-merge`, preserved branch) stage grouping, KPI exclusion from `Merged`, and non-capsule topology
+    const withFinishedSnapshot = parseGitGraphSnapshot({
+      ...DEMO_GIT_GRAPH_SNAPSHOT,
+      workflows: [
+        ...DEMO_GIT_GRAPH_SNAPSHOT.workflows,
+        {
+          slug: 'parked-branch-feat',
+          title: 'Parked Branch Feature',
+          stage: 'finished',
+          stageLabel: 'Finished',
+          isActive: false,
+          requester: 'Zaber',
+          updatedAt: '2026-12-29T09:00:00.000Z',
+          branch: 'specovo/parked-branch-feat',
+          baseRef: 'main',
+          targetBranch: 'main',
+          spanCommitShas: [],
+          revisionRound: 1,
+        },
+      ],
+    });
+    expect(withFinishedSnapshot).not.toBeNull();
+    const groupsWithFinished = groupWorkflowsForBoard(withFinishedSnapshot!, '');
+    expect(groupsWithFinished.history.some((w) => w.slug === 'parked-branch-feat')).toBe(true);
+    expect(groupsWithFinished.active.some((w) => w.slug === 'parked-branch-feat')).toBe(false);
+    const kpiBase = computeMacroKpiSummary(DEMO_GIT_GRAPH_SNAPSHOT);
+    const kpiWithFinished = computeMacroKpiSummary(withFinishedSnapshot!);
+    expect(kpiWithFinished.merged).toBe(kpiBase.merged);
+    expect(kpiWithFinished.active).toBe(kpiBase.active);
   });
 });
 
@@ -1140,12 +1170,12 @@ describe.skipIf(!CHROMIUM_BIN || !fs.existsSync(CHROMIUM_BIN))(
 
           // Re-open rowA, push live update, then close with Escape key and verify focus restore
           rowA.click();
-          await new Promise((r) => setTimeout(r, 16));
+          await new Promise((r) => setTimeout(r, 40));
           win.__SPECOVO_GIT_GRAPH_HOST__.pushSnapshot({
             ...${JSON.stringify(richSnapshot)},
             contentHash: 'live-refresh-820-001',
           });
-          await new Promise((r) => setTimeout(r, 16));
+          await new Promise((r) => setTimeout(r, 40));
           if (!dialog.open) throw new Error('Expected dialog to stay open after live push');
           doc.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
           const closedByEsc = !dialog.open;

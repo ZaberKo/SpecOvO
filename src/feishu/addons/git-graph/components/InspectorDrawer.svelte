@@ -306,7 +306,9 @@
   aria-labelledby="drawer-title"
   onclose={() => {
     if (dialogEl) dialogEl.returnValue = '';
-    onClose();
+    if (!dialogEl?.open) {
+      onClose();
+    }
   }}
 >
   {#if wfVM}

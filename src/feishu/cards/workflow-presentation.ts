@@ -90,6 +90,13 @@ const WORKFLOW_STAGE_META: Readonly<Record<WorkflowStage, WorkflowStageMeta>> = 
     progressPillColor: "green",
     defaultStatus: "Specification synced and changes merged cleanly into target branch",
   },
+  finished: {
+    label: "Finished",
+    dashboardColor: "turquoise",
+    progressBadge: "Finished (Branch Preserved)",
+    progressPillColor: "turquoise",
+    defaultStatus: "Specification synced on workflow branch and worktree closed without target-branch merge",
+  },
   abandoned: {
     label: "Abandoned",
     dashboardColor: "neutral",

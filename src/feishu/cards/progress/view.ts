@@ -126,13 +126,15 @@ function buildVerticalStepperMarkdown(
     return "<font color='grey'>✕</font> **Abandoned** — Workflow closed and worktree deleted";
   }
 
-  if (state.stage === "merged") {
+  if (state.stage === "merged" || state.stage === "finished") {
+    const syncTitle = state.stage === "finished" ? "Sync (Branch Preserved)" : "Sync";
+    const syncCheckColor = state.stage === "finished" ? "turquoise" : "green";
     if (state.isZeroCode) {
       return [
         `<font color='green'>✓</font> <font color='grey'>${stepLabels[0]}</font>`,
         `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
         `<font color='grey'>– Apply & Verify (spec-only)</font>`,
-        `<font color='green'>✓</font> **Sync** — ${statusText}`,
+        `<font color='${syncCheckColor}'>✓</font> **${syncTitle}** — ${statusText}`,
       ].join("\n");
     }
     return [
@@ -140,7 +142,7 @@ function buildVerticalStepperMarkdown(
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[1]}</font>`,
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[2]}</font>`,
       `<font color='green'>✓</font> <font color='grey'>${stepLabels[3]}</font>`,
-      `<font color='green'>✓</font> **Sync** — ${statusText}`,
+      `<font color='${syncCheckColor}'>✓</font> **${syncTitle}** — ${statusText}`,
     ].join("\n");
   }
 
@@ -291,6 +293,15 @@ function buildProgressMetaAndDocLinks(state: ThreadProgressCardState): {
       metaParts.push(`merged \`${escapeCardMarkdownText(cleanTarget)}\``);
     } else if (cleanSha) {
       metaParts.push(`merged @ \`${escapeCardMarkdownText(cleanSha.slice(0, 7))}\``);
+    }
+  } else if (state.stage === "finished") {
+    const preservedBranch = cleanBranch || `specovo/${state.taskSlug}`;
+    if (cleanSha) {
+      metaParts.push(
+        `branch \`${escapeCardMarkdownText(preservedBranch)}\` @ \`${escapeCardMarkdownText(cleanSha.slice(0, 7))}\``,
+      );
+    } else {
+      metaParts.push(`branch \`${escapeCardMarkdownText(preservedBranch)}\``);
     }
   } else if (cleanTarget) {
     metaParts.push(`target \`${escapeCardMarkdownText(cleanTarget)}\``);

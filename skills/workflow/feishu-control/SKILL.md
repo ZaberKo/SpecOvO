@@ -9,26 +9,44 @@ description: >-
 
 # `specovo-bot` Control Modules Reference
 
-`specovo-bot` (`bash`, automatically signed to the current sender and chat) provides **6 decoupled functional modules** for inspecting state, rendering Feishu cards/docs, and managing workflow worktrees. Run `specovo-bot --help` anytime to check usage.
+`specovo-bot` (`bash`, automatically signed to the current sender, chat, and thread) provides **6 decoupled functional modules** for inspecting state, rendering Feishu cards/docs, and managing workflow worktrees. Run `specovo-bot --help` anytime for scope-filtered usage.
+
+### Scope & Default Resolution Rules (`--workflow` vs. DM-Only `--project`)
+
+- **Project resolution (`--project <project>` is `Global Admin` DM ONLY)**:
+  - **Bound project groups**: Automatically target the group's bound project. **Never pass `--project`** inside a project group (`specovo-bot` rejects `--project` in groups).
+  - **`Global Admin` DM**: Not bound to a single project, so pass `--project <project>` whenever targeting a specific project (optional only on `status` and `card config` for global views).
+- **Workflow resolution (`[--workflow <slug>]` is optional on active threads, required when idle)**:
+  - **Omitting `--workflow <slug>`**: Automatically targets the active workflow attached to the current Feishu thread (`currentThreadWorkflow` in `specovo-bot status`, also exported as `$SPECOVO_WORKFLOW_SLUG` in `bash`).
+  - **When the current thread has no active workflow (idle/already-closed thread, or DM)**: You **must** pass `--workflow <slug>` explicitly on `finish` (and run `specovo-bot start <workflow-slug>` first before `stage` or `card approval`, which only operate on their own thread's active workflow).
 
 ## 1. Read-Only Status (`Global Admin` DM or Bound Group)
 
 ```bash
+# Bound project group:
+specovo-bot status [--workflow <slug>]
+
+# Global Admin DM:
 specovo-bot status [--project <project>] [--workflow <slug>]
 ```
-- **Bound group**: omit `--project` (auto-scoped to current project).
-- **`Global Admin` DM**: omit `--project` for global defaults + all projects, or pass `--project <project>` (`--workflow <slug>` for single-workflow detail).
+- **Bound group**: Returns `currentBranch`, `currentThreadWorkflow` (`"<slug>"` or `null`), `activeWorkflows`, `recentHistory`, and `effectiveConfig` (or full single-workflow detail when `--workflow <slug>` is passed).
+- **`Global Admin` DM**: Omit `--project` for global defaults + all projects, or pass `--project <project>` (`--project <project> --workflow <slug>` for single-workflow detail).
 
 ## 2. Interactive Cards (`config`, `dashboard`, `approval`)
 
 ```bash
-specovo-bot card config [--project <project>]
-specovo-bot card dashboard [--project <project>]
+# Bound project group:
+specovo-bot card config
+specovo-bot card dashboard
 specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]
+
+# Global Admin DM:
+specovo-bot card config [--project <project>]
+specovo-bot card dashboard --project <project>
 ```
-- **`card config`**: in `Global Admin` DM, sends the **Global Config Card** (or a project's **Project Config Card** when `--project <project>` is passed); in a bound group thread, posts the **Project Config Card** in-thread (`Maintainer`s save/reset; ordinary `Member`s view grayed-out `disabled: true` controls). Clicking `[ Config ]` on the pinned main-chat `Project Board` sends a per-user dismissible `[ Close ]` Feishu Ephemeral Card visible strictly to the clicking user.
-- **`card dashboard`**: refreshes (or re-creates and pins in main chat if missing) the single pinned **Project Workflows Dashboard Card** and syncs the group's top `chat_tab` **Project Board Cloud Doc** (in `Global Admin` DM, `--project <project>` sends a DM preview).
-- **`card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]`** (bound-group workflow thread): write a **point-first TextFold Markdown** file (`# Replies that fold`) to `<artifactsDir>/review-<phase>.md` or `$SPECOVO_ARTIFACTS_DIR/review-<slug>.md` (using built-in `write` or `bash` into `projects/<project>/artifacts/` — **never** write it to `/tmp/...` in one `bash` call for a later command, because `bwrap` uses an ephemeral per-command `/tmp`), then run this command to upload any referenced local screenshots and post the **In-Thread Approval Card** (defaulting to `Points` with per-item click-to-unfold `.local-open` rounded cards and global `[ Points ] [ Brief ] [ Full ]` zoom, auto-superseding any earlier pending card in this thread, with zero separate Review Cloud Doc):
+- **`card config`**: In `Global Admin` DM, sends the **Global Config Card** (or a project's **Project Config Card** with `--project <project>`); in a bound group thread, posts the **Project Config Card** in-thread (`Maintainer`s save/reset; ordinary `Member`s view grayed-out `disabled: true` controls). Clicking `[ Config ]` on the pinned main-chat `Project Board` sends a per-user dismissible `[ Close ]` Feishu Ephemeral Card visible strictly to the clicking user.
+- **`card dashboard`**: Refreshes (or re-creates and pins in main chat if missing) the single pinned **Project Workflows Dashboard Card** and syncs the group's top `chat_tab` **Project Board Cloud Doc** (in `Global Admin` DM, `--project <project>` sends a DM preview).
+- **`card approval --phase <plan|acceptance> --file <md-path> [--workflow <slug>]`** (bound-group active workflow thread only): Write a **point-first TextFold Markdown** file (`# Replies that fold`) to `<artifactsDir>/review-<phase>.md` or `$SPECOVO_ARTIFACTS_DIR/review-<slug>.md` (using built-in `write` or `bash` into `projects/<project>/artifacts/` — **never** write it to `/tmp/...` in one `bash` call for a later command, because `bwrap` uses an ephemeral per-command `/tmp`), then run this command to upload any referenced local screenshots and post the **In-Thread Approval Card** (defaulting to `Points` with per-item click-to-unfold `.local-open` rounded cards and global `[ Points ] [ Brief ] [ Full ]` zoom, auto-superseding any earlier pending card in this thread):
   ```markdown
   # Add OAuth2 PKCE Login
 
@@ -49,7 +67,7 @@ specovo-bot card approval --phase <plan|acceptance> --file <md-path> [--workflow
     - Every numbered item (`1..N`) folds deterministically by sentence boundaries: **1st sentence = the standalone point** (shown at default `Points`, must make complete sense on its own without meta-openers like *"First, let's look at..."*), **2nd sentence = the reason or trade-off** (added at `Brief`), and **3rd+ sentences = concrete behavior, edge cases, or live verification outcomes** (revealed when clicking that item into its `.local-open` card or switching to `Full`, along with any indented fenced code blocks or `![caption](./shot.png)` screenshots under `$SPECOVO_ARTIFACTS_DIR`).
     - Write clear, natural human prose in the user's conversation language (keeping code identifiers, repo-relative paths, and CLI commands in English) — **never** paste raw `MUST` / `MUST NOT` RFC-2119 spec clauses into the review Markdown.
     - Omit `Out of scope:`, `Removed / Breaking:`, `Revision:` (Round >= 2), and `Blocking:` lines when unused; include `Blocking: <unresolved external/non-converging blocker>` only when explicit 2-step human override is required.
-  - Approval Cards expose zero checkbox gates and zero inline feedback inputs: clicking `[ Approve ]` works in 1 click (or a 2-step inline `[ Override & Approve... ]` -> `[ Confirm Approve ]` button confirmation when `Blocking:` is present) and wakes you with `[System Approval Verified]` (on `acceptance`, running `spec-sync` to commit on `<worktree>` first and asking the user before merging onto `<target-branch>` & calling `specovo-bot finish`, unless auto-merge was already requested in-thread or in `MEMORY.md`). Users unfold individual items in-place, request changes by referencing item numbers `1..N`, or approve conversationally in the thread. Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
+  - Approval Cards expose zero checkbox gates and zero inline feedback inputs: clicking `[ Approve ]` works in 1 click (or a 2-step inline `[ Override & Approve... ]` -> `[ Confirm Approve ]` button confirmation when `Blocking:` is present) and wakes you with `[System Approval Verified]` (on `acceptance`, running `spec-sync` to commit on `<worktree>` first while preserving `<worktree>`, then asking the user whether to merge onto `<target-branch>` [`Merged`] or close out keeping `specovo/<slug>` [`specovo-bot finish --no-merge` -> `Finished`], unless auto-merge was already requested in-thread or in `MEMORY.md`). Users unfold individual items in-place, request changes by referencing item numbers `1..N`, or approve conversationally in the thread. Advancing stage or finishing via chat automatically locks any unclicked Approval Card.
 
 ## 3. Initialize a Project Group (Unbound Group + Group `Maintainer` Only)
 
@@ -64,24 +82,31 @@ specovo-bot init <project> [--repo <git-url>]
 ```bash
 specovo-bot start <workflow-slug> [--base <ref>]
 ```
-- `<workflow-slug>` is a unique semantic ASCII `kebab-case` identifier (`^[a-z0-9][a-z0-9-]{1,47}$`). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current `HEAD`; if a configured base branch such as `dev` lacks a local ref, check `origin/<branch>` via `git branch --track <branch> origin/<branch>` first before creating a new branch from `HEAD`).
+- `<workflow-slug>` is a unique semantic ASCII `kebab-case` identifier (`^[a-z0-9][a-z0-9-]{1,47}$`, checked atomically against active/historical `state/`, `worktrees/`, Git `specovo/<slug>` branches, and base-tree `spec/changes/{<slug>,archive/*-<slug>}`; pick a more specific semantic slug if a collision is reported). Optional `--base <ref>` accepts any Git branch, tag, or commit SHA (defaulting to current `HEAD`; if a configured base branch such as `dev` lacks a local ref, check `origin/<branch>` via `git branch --track <branch> origin/<branch>` first before creating a new branch from `HEAD`).
 - Provisions `worktrees/<workflow-slug>/` (code + `spec/` in one Git worktree), posts and `Pin`s the in-thread **Workflow Card** (`Grill` stage), and refreshes `Project Board`.
 
 ## 5. Update Active Workflow Stage (Bound Group Active Workflow Thread)
 
 ```bash
-specovo-bot stage <grill|plan|apply|verify|sync> [--note "<localized-short-status>"]
+specovo-bot stage <grill|plan|apply|verify|sync> [--note "<localized-short-status>"] [--workflow <slug>]
 ```
-- Updates persisted stage, refreshes `tasks.md` `- [x]` progress and `--note` directly on the user-facing **Workflow Card** and **Project Board** (write `--note` in the conversation language with zero host paths or internal debug jargon), auto-locks any superseded pending Approval Card, and provisions/wakes the workflow's `Herdr` workspace on `apply`/`verify`.
+- Targets the current thread's active workflow (if `--workflow <slug>` is passed explicitly, validates that it belongs to the current thread). Updates persisted stage, refreshes `tasks.md` `- [x]` progress and `--note` on the **Workflow Card** and **Project Board** (write `--note` in the conversation language with zero host paths), auto-locks any superseded pending Approval Card, and provisions/wakes the workflow's `Herdr` workspace on `apply`/`verify`.
 
-## 6. Finish or Abandon a Workflow (Merged Closeout OR Unfinished Abandon)
+## 6. Finish or Abandon a Workflow (`Merged` | `--no-merge` `Finished` | `--abandon` `Abandoned`)
 
 ```bash
-# Normal Merged closeout (after spec-sync & verified local target-branch merge):
-specovo-bot finish [--branch <target-branch>]
+# 1) Merged closeout (run Git merge into <target-branch> FIRST, then call finish):
+specovo-bot finish [--branch <target-branch>] [--workflow <slug>]
 
-# Abandon an unfinished workflow (this thread when <workflow-slug> is omitted, or cross-thread by <workflow-slug>):
-specovo-bot finish --abandon [<workflow-slug>] [--project <project>]
+# 2) Unmerged branch-preserving Finished closeout (deletes worktree, keeps Git branch specovo/<slug>):
+specovo-bot finish --no-merge [--workflow <slug>]
+
+# 3) Abandon an unfinished workflow (deletes worktree + temporary branch):
+specovo-bot finish --abandon [--workflow <slug>]
+
+# From Global Admin DM (both --project and --workflow are required):
+specovo-bot finish [--branch <target-branch> | --no-merge | --abandon] --project <project> --workflow <slug>
 ```
-- **Normal Merged Mode**: Auto-detects `<target-branch>` and landed commit SHA from `<repoPath>` (pass `--branch <target-branch>` explicitly whenever delivered to a different branch than `start --base` or when `--base` was a tag, commit SHA, or `origin/...` ref). Syncs the Cloud Docs `spec/` mirror from `<repoPath>`, locks any unclicked Approval Card, stops subagents and closes the workflow's `Herdr` workspace, deletes `worktrees/<slug>`, detaches the thread, marks & **`Unpin`s** the Workflow Card (`Merged`), refreshes `Project Board`, and posts the main-chat `Merged` broadcast. *(For PR workflows where `<target-branch>` is not yet merged into `<repoPath>`, hold off on `specovo-bot finish` until the PR lands unless `MEMORY.md` or the user prefers closing out upon PR creation.)*
-- **Abandon Mode**: Available to any member of the bound group (or `Global Admin` DM with `--project <project>`). Stops subagents, closes the `Herdr` workspace, deletes `worktrees/<slug>` and its temporary branch, detaches the thread, tombstones & **`Unpin`s** the Workflow Card (`Abandoned`), and refreshes `Project Board`.
+- **Merged Mode (`finish [--branch <target-branch>] [--workflow <slug>]`)**: `specovo-bot finish` **never** runs `git merge` internally — merge `specovo/<slug>` into `<target-branch>` in Git first (under `flock`), then invoke `finish`. Verifies Git merge ancestry on `<target-branch>` (failing closed without deleting `<worktree>` or `specovo/<slug>` if unmerged, and auto-detecting `<target-branch>` unless `--branch` overrides), syncs the Cloud Docs `spec/` mirror from `<repoPath>`, locks any open Approval Card, stops subagents and closes `Herdr`, deletes `worktrees/<slug>` **and** merged branch `specovo/<slug>`, detaches the thread, marks & **`Unpin`s** the Workflow Card (`Merged`), refreshes `Project Board` (enabling 2-step `[ Revert ]`), and posts the green main-chat **`Merged`** broadcast. Also accepts `--workflow <slug>` to upgrade a previously `--no-merge` `Finished` branch to `Merged` once merged in Git.
+- **Finished Mode (`finish --no-merge [--workflow <slug>]`)**: Closes out a synced workflow without merging into `<target-branch>`: locks any open Approval Card, stops subagents and closes `Herdr`, deletes `worktrees/<slug>` **while preserving Git branch `specovo/<slug>`**, detaches the thread, marks & **`Unpin`s** the Workflow Card (`Finished`), refreshes `Project Board` (`Finished` in `History` without `[ Revert ]`, keeping `specovo/<slug>` visible on the Git Graph), and posts the turquoise main-chat **`Finished`** broadcast (`specovo/<slug> · <sha7>`).
+- **Abandon Mode (`finish --abandon [--workflow <slug>]`)**: Stops subagents, closes `Herdr`, deletes `worktrees/<slug>` and its temporary branch, detaches the thread, tombstones & **`Unpin`s** the Workflow Card (`Abandoned`), and refreshes `Project Board` with zero delivery broadcast.

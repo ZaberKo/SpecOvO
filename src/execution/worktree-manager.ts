@@ -554,6 +554,113 @@ export class SingleWorktreeManager {
   }
 
   /**
+   * Enforces the deterministic 4-layer `<workflow-slug>` uniqueness check across:
+   * 1. Persisted `state/<slug>.jsonc` (active or historical) & `worktrees/<slug>/` directory,
+   * 2. Local `refs/heads/specovo/<slug>` & remote-tracking `refs/remotes/origin/specovo/<slug>` branches,
+   * 3. Target base commit tree `spec/changes/<slug>` & `spec/changes/archive/*-<slug>`.
+   */
+  public async assertWorkflowSlugAvailable(options: {
+    project: ExecutionProjectConfig;
+    slug: string;
+    baseRef?: string;
+  }): Promise<void> {
+    const { project, slug, baseRef } = options;
+    validateSafeIdentifier(project.name, 'project.name');
+    validateWorkflowSlug(slug, 'slug');
+    assertTargetRepoIsolated(this.specovoHome, project.repoPath);
+
+    if (this.store.listWorkflowSlugs(project.name).includes(slug)) {
+      const existing = this.store.getWorkflowState(project.name, slug);
+      const stageSuffix = existing?.stage ? ` (stage: ${existing.stage})` : '';
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Workflow slug "${slug}" already exists in project "${project.name}"${stageSuffix}. Choose a different semantic slug.`,
+      );
+    }
+
+    const worktreePath = this.getWorktreePath(project.name, slug);
+    try {
+      await fs.access(worktreePath);
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Workflow slug "${slug}" already has an existing worktree directory in project "${project.name}". Choose a different semantic slug.`,
+      );
+    } catch (err) {
+      if (err instanceof WorktreeError) {
+        throw err;
+      }
+      // Directory does not exist — good.
+    }
+
+    const targetRepoPath = path.resolve(project.repoPath);
+    if (!(await isGitRepository(targetRepoPath))) {
+      return;
+    }
+
+    const branch = this.getBranchName(slug);
+    if (await branchExists(targetRepoPath, branch)) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Git branch "${branch}" already exists in project "${project.name}". Choose a different semantic slug.`,
+      );
+    }
+    const remoteBranchSha = await getRefSha(targetRepoPath, `refs/remotes/origin/${branch}`);
+    if (remoteBranchSha) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Remote Git branch "origin/${branch}" already exists in project "${project.name}". Choose a different semantic slug.`,
+      );
+    }
+
+    if (await hasAnyCommits(targetRepoPath)) {
+      const resolvedBase = await resolveCodeBaseRef(targetRepoPath, baseRef, {
+        initializeEmptyRepo: false,
+      });
+      if (resolvedBase.baseCommitSha) {
+        const changesTree = await runGit(
+          targetRepoPath,
+          ['ls-tree', '--name-only', `${resolvedBase.baseCommitSha}:spec/changes`],
+          { allowFailure: true },
+        );
+        if (changesTree.exitCode === 0 && changesTree.stdout) {
+          const changeNames = changesTree.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter(Boolean);
+          if (changeNames.includes(slug)) {
+            throw new WorktreeError(
+              'WORKTREE_ERROR',
+              `Change directory "spec/changes/${slug}" already exists on base ref "${resolvedBase.baseRef}" in project "${project.name}". Choose a different semantic slug.`,
+            );
+          }
+        }
+
+        const archiveTree = await runGit(
+          targetRepoPath,
+          ['ls-tree', '--name-only', `${resolvedBase.baseCommitSha}:spec/changes/archive`],
+          { allowFailure: true },
+        );
+        if (archiveTree.exitCode === 0 && archiveTree.stdout) {
+          const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const datedArchivePattern = new RegExp(
+            `^\\d{4}-\\d{2}-\\d{2}-${escapedSlug}(?:-\\d+)?$`,
+          );
+          const matchedArchive = archiveTree.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((name) => name === slug || datedArchivePattern.test(name));
+          if (matchedArchive) {
+            throw new WorktreeError(
+              'WORKTREE_ERROR',
+              `Workflow slug "${slug}" already exists in archived specs ("spec/changes/archive/${matchedArchive}") on base ref "${resolvedBase.baseRef}". Choose a different semantic slug.`,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /**
    * Provisions one flattened Git worktree directly at `projects/<project>/worktrees/<slug>/`
    * on branch `specovo/<slug>` starting from `baseRef` (branch, tag, or commit SHA; defaulting
    * to `HEAD` and auto-initializing an empty commit on unborn repos), creates sibling
@@ -602,21 +709,27 @@ export class SingleWorktreeManager {
 
     const branch = this.getBranchName(slug);
     const worktreeAlreadyExists = await isGitRepository(worktreePath);
-    if (!worktreeAlreadyExists) {
-      const hasBranch = await branchExists(targetRepoPath, branch);
-      if (hasBranch) {
-        await runGit(targetRepoPath, ['worktree', 'add', worktreePath, branch]);
-      } else {
-        await runGit(targetRepoPath, [
-          'worktree',
-          'add',
-          '-b',
-          branch,
-          worktreePath,
-          resolvedBase.startPoint,
-        ]);
-      }
+    if (worktreeAlreadyExists) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Worktree "${worktreePath}" already exists in project "${project.name}". Choose a different semantic slug.`,
+      );
     }
+    const hasBranch = await branchExists(targetRepoPath, branch);
+    if (hasBranch) {
+      throw new WorktreeError(
+        'WORKTREE_ERROR',
+        `Git branch "${branch}" already exists in project "${project.name}". Choose a different semantic slug.`,
+      );
+    }
+    await runGit(targetRepoPath, [
+      'worktree',
+      'add',
+      '-b',
+      branch,
+      worktreePath,
+      resolvedBase.startPoint,
+    ]);
 
     const overlaps = await this.scanSiblingCapabilityOverlaps(project, slug, plannedCapabilities);
 

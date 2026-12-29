@@ -340,4 +340,73 @@ describe('SingleWorktreeManager (Task 2.1)', () => {
       }),
     ).rejects.toThrow(PathSecurityError);
   });
+
+  it('enforces 4-layer workflow slug uniqueness across state/, worktrees/, Git branches, and base-tree spec/changes + archive', async () => {
+    // 1. Existing `state/<slug>.jsonc` (even historical `merged`)
+    manager.store.writeWorkflowState({
+      slug: 'hist-auth',
+      project: project.name,
+      threadId: 'omt_hist_1',
+      requesterId: 'ou_maint_alice',
+      stage: 'merged',
+      revisionRound: 1,
+      flaggedDecisions: [],
+      checkedDecisions: [],
+      approvalState: {},
+      createdAt: '2026-12-28T00:00:00.000Z',
+      updatedAt: '2026-12-28T00:00:00.000Z',
+    });
+    await expect(
+      manager.assertWorkflowSlugAvailable({ project, slug: 'hist-auth' }),
+    ).rejects.toThrow(/already exists.*stage: merged/);
+
+    // 2. Existing Git branch `specovo/<slug>` without `state/` record (e.g. after SPECOVO_HOME reset)
+    await runGit(targetRepoPath, ['branch', 'specovo/stale-branch', 'HEAD']);
+    await expect(
+      manager.assertWorkflowSlugAvailable({ project, slug: 'stale-branch' }),
+    ).rejects.toThrow(/Git branch "specovo\/stale-branch" already exists/);
+    await expect(
+      manager.provisionWorktree({ project, slug: 'stale-branch' }),
+    ).rejects.toThrow(/Git branch "specovo\/stale-branch" already exists/);
+
+    // 3. Existing `spec/changes/<slug>` or `spec/changes/archive/<YYYY-MM-DD>-<slug>` on target base ref
+    await fs.mkdir(path.join(targetRepoPath, 'spec', 'changes', 'active-in-tree'), {
+      recursive: true,
+    });
+    await fs.writeFile(
+      path.join(targetRepoPath, 'spec', 'changes', 'active-in-tree', 'proposal.md'),
+      '## Why\nTest\n',
+      'utf8',
+    );
+    await fs.mkdir(
+      path.join(targetRepoPath, 'spec', 'changes', 'archive', '2026-12-15-archived-feat'),
+      { recursive: true },
+    );
+    await fs.writeFile(
+      path.join(
+        targetRepoPath,
+        'spec',
+        'changes',
+        'archive',
+        '2026-12-15-archived-feat',
+        'proposal.md',
+      ),
+      '## Why\nArchived\n',
+      'utf8',
+    );
+    await runGit(targetRepoPath, ['add', 'spec/changes']);
+    await runGit(targetRepoPath, ['commit', '-m', 'Add active and archived changes']);
+
+    await expect(
+      manager.assertWorkflowSlugAvailable({ project, slug: 'active-in-tree' }),
+    ).rejects.toThrow(/spec\/changes\/active-in-tree/);
+    await expect(
+      manager.assertWorkflowSlugAvailable({ project, slug: 'archived-feat' }),
+    ).rejects.toThrow(/spec\/changes\/archive\/2026-12-15-archived-feat/);
+
+    // Fresh distinct semantic slug passes cleanly
+    await expect(
+      manager.assertWorkflowSlugAvailable({ project, slug: 'archived-feat-v2' }),
+    ).resolves.toBeUndefined();
+  });
 });

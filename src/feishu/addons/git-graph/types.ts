@@ -74,6 +74,7 @@ export type GitGraphWorkflowStage =
   | 'outcome_review'
   | 'merging'
   | 'merged'
+  | 'finished'
   | 'abandoned'
   | 'reverted'
   | 'blocked';
@@ -145,6 +146,7 @@ const VALID_WORKFLOW_STAGES = new Set<string>([
   'outcome_review',
   'merging',
   'merged',
+  'finished',
   'abandoned',
   'reverted',
   'blocked',

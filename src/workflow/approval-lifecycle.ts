@@ -751,6 +751,7 @@ export class ApprovalLifecycleManager {
     const hasMovedPastGate =
       gateRecord?.status === 'approved' ||
       task.stage === 'merged' ||
+      task.stage === 'finished' ||
       task.stage === 'reverted' ||
       (phase === 'plan' &&
         (task.stage === 'coding' ||

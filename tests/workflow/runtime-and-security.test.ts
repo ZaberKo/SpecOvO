@@ -248,11 +248,14 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
             operatorId: req.senderId,
             ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
             ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+            ...(req.noMerge ? { noMerge: true } : {}),
+            ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
           });
           return {
             ok: true,
             slug: finished.slug,
-            stage: 'merged',
+            stage: finished.stage === 'finished' ? 'finished' : 'merged',
+            ...(finished.branch ? { branch: finished.branch } : {}),
             ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
             ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
           };
@@ -1325,11 +1328,14 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
             operatorId: req.senderId,
             ...(req.targetBranch ? { targetBranch: req.targetBranch } : {}),
             ...(req.commitSha ? { commitSha: req.commitSha } : {}),
+            ...(req.noMerge ? { noMerge: true } : {}),
+            ...(req.allowGlobalAdmin ? { allowGlobalAdmin: true } : {}),
           });
           return {
             ok: true,
             slug: finished.slug,
-            stage: 'merged',
+            stage: finished.stage === 'finished' ? 'finished' : 'merged',
+            ...(finished.branch ? { branch: finished.branch } : {}),
             ...(finished.codeTargetBranch ? { targetBranch: finished.codeTargetBranch } : {}),
             ...(finished.codeCommitSha ? { commitSha: finished.codeCommitSha } : {}),
           };
@@ -1415,9 +1421,43 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         ['finish', '--help'],
       );
       expect(helpRes.ok).toBe(true);
-      expect(helpRes.stdout).toContain('finish [--branch <target-branch>]');
-      expect(helpRes.stdout).toContain('finish --abandon [<workflow-slug>] [--project <project>]');
+      expect(helpRes.stdout).toContain('finish [--branch <target-branch>] [--workflow <slug>]');
+      expect(helpRes.stdout).toContain('finish --no-merge [--workflow <slug>]');
+      expect(helpRes.stdout).toContain('finish --abandon [--workflow <slug>]');
+      expect(helpRes.stdout).not.toContain('--project <project>');
+      expect(helpRes.stdout).not.toContain('init <project>');
       expect(helpRes.stdout).not.toContain('--commit');
+
+      const dmHelpRes = await botControl.executeArgs(
+        {
+          scope: 'dm',
+          senderId: 'ou_admin_root',
+          chatId: 'oc_p2p_admin',
+          threadId: 'oc_p2p_admin',
+          rootMessageId: 'om_dm_help',
+          messageId: 'om_dm_help',
+          exp: Date.now() + 60_000,
+        },
+        ['--help'],
+      );
+      expect(dmHelpRes.ok).toBe(true);
+      expect(dmHelpRes.stdout).toContain('--project <project>');
+      expect(dmHelpRes.stdout).not.toContain('init <project>');
+      expect(dmHelpRes.stdout).not.toContain('start <workflow-slug>');
+
+      // Long-running turn token TTL (> 15 minutes): newly signed tokens remain valid well past 15m
+      const signedLongTurnToken = botControl.signTurnToken({
+        scope: 'bound_group',
+        projectId: 'finish-cli-proj',
+        senderId: 'ou_member_1',
+        chatId: 'oc_export_group',
+        threadId: 'omt_help',
+        rootMessageId: 'om_help',
+        messageId: 'om_help',
+      });
+      const verifiedClaims = botControl.verifyTurnToken(signedLongTurnToken);
+      expect(verifiedClaims).toBeDefined();
+      expect(verifiedClaims!.exp - Date.now()).toBeGreaterThan(60 * 60_000);
 
       // ---------------------------------------------------------------------
       // (a) Same-thread `specovo-bot finish --abandon` executed mid-turn by Orchestrator:
@@ -1515,11 +1555,11 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       // Zero Merged delivery broadcast posted to main chat!
       expect(sb.feishu.dmMessages.slice(dmCountBeforeSame)).toHaveLength(0);
 
-      // No active workflow remains on thread -> same-thread `finish --abandon` now tells user to pass <workflow-slug>
+      // No active workflow remains on thread -> same-thread `finish --abandon` now tells user to pass `--workflow <slug>`
       const emptySameAbandon = await botControl.executeArgs(threadAClaims, ['finish', '--abandon']);
       expect(emptySameAbandon.ok).toBe(false);
       expect(emptySameAbandon.stderr).toBe(
-        "No active workflow is attached to this thread. Pass <workflow-slug> to abandon another thread's unfinished workflow.",
+        'No active workflow is attached to this thread. Pass `--workflow <slug>` to abandon a specific unfinished workflow in this project (run `specovo-bot status` to list active workflows).',
       );
 
       // Thread is detached -> immediately starting a brand-new workflow in the SAME thread succeeds!
@@ -1589,14 +1629,30 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
       expect(badCombo.ok).toBe(false);
       expect(badCombo.stderr).toContain('--abandon');
 
-      const badNonAbandonSlug = await botControl.executeArgs(threadAClaims, [
+      const badNoMergeCombo = await botControl.executeArgs(threadAClaims, [
         'finish',
-        'same-thread-followup',
+        '--no-merge',
+        '--branch',
+        'develop',
       ]);
-      expect(badNonAbandonSlug.ok).toBe(false);
-      expect(badNonAbandonSlug.stderr).toBe(
-        'Usage: specovo-bot finish [--branch <target-branch>] or specovo-bot finish --abandon [<workflow-slug>]',
-      );
+      expect(badNoMergeCombo.ok).toBe(false);
+      expect(badNoMergeCombo.stderr).toContain('--no-merge');
+
+      const badAbandonNoMergeCombo = await botControl.executeArgs(threadAClaims, [
+        'finish',
+        '--abandon',
+        '--no-merge',
+      ]);
+      expect(badAbandonNoMergeCombo.ok).toBe(false);
+      expect(badAbandonNoMergeCombo.stderr).toContain('mutually exclusive');
+      // Passing `--project` inside `bound_group` is rejected across commands (even when passing the same project name)
+      const badSameProjectInGroup = await botControl.executeArgs(threadAClaims, [
+        'status',
+        '--project',
+        'finish-cli-proj',
+      ]);
+      expect(badSameProjectInGroup.ok).toBe(false);
+      expect(badSameProjectInGroup.stderr).toContain('Global Admin Direct Messages');
 
       const badCrossProject = await botControl.executeArgs(threadAClaims, [
         'finish',
@@ -1606,7 +1662,15 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         'other-proj',
       ]);
       expect(badCrossProject.ok).toBe(false);
-      expect(badCrossProject.stderr).toContain('Cross-project access');
+      expect(badCrossProject.stderr).toContain('Global Admin Direct Messages');
+
+      // `specovo-bot status` in bound group highlights `currentThreadWorkflow` for this thread vs idle threads
+      const statusInThreadA = await botControl.executeArgs(threadAClaims, ['status']);
+      expect(statusInThreadA.ok).toBe(true);
+      expect(
+        (JSON.parse(statusInThreadA.stdout) as { project: { currentThreadWorkflow: string | null } })
+          .project.currentThreadWorkflow,
+      ).toBe('same-thread-followup');
 
       // Non-group outsider in Thread B is DENIED
       const threadBOutsiderClaims = {
@@ -1657,7 +1721,7 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         ['finish', '--abandon', '--project', 'finish-cli-proj'],
       );
       expect(dmMissingSlug.ok).toBe(false);
-      expect(dmMissingSlug.stderr).toContain('<workflow-slug>');
+      expect(dmMissingSlug.stderr).toContain('--workflow <slug>');
 
       // Bound-group Member (`ou_member_2`, NOT the original requester) succeeds cross-thread,
       // interrupting Thread A's running subagent & streaming card!
@@ -1815,6 +1879,132 @@ describe('Clean 3-Role Routing, `~/.specovo/durable/`, Unified `specovo-bot`, Te
         expectedHeadSha,
       ]);
       expect(compatFinish.ok).toBe(true);
+
+      // ---------------------------------------------------------------------
+      // (d) Concurrent cross-thread `(projectId, slug)` start race guard,
+      //     unmerged `finish` fail-closed ancestry check, `--no-merge` `Finished`
+      //     (preserving `specovo/<slug>`), idle-thread missing `--workflow` hint,
+      //     and cross-thread `finished -> merged` upgrade!
+      // ---------------------------------------------------------------------
+      const threadC1Claims = {
+        ...threadAClaims,
+        threadId: 'omt_race_c1',
+        rootMessageId: 'om_race_c1',
+        messageId: 'om_race_c1',
+      };
+      const threadC2Claims = {
+        ...threadAClaims,
+        threadId: 'omt_race_c2',
+        rootMessageId: 'om_race_c2',
+        messageId: 'om_race_c2',
+      };
+      const [race1, race2] = await Promise.all([
+        botControl.executeArgs(threadC1Claims, ['start', 'concurrent-race-slug']),
+        botControl.executeArgs(threadC2Claims, ['start', 'concurrent-race-slug']),
+      ]);
+      expect([race1.ok, race2.ok].sort()).toEqual([false, true]);
+      const raceWinnerClaims = race1.ok ? threadC1Claims : threadC2Claims;
+      const raceLoserClaims = race1.ok ? threadC2Claims : threadC1Claims;
+
+      // Author an unmerged commit inside `worktrees/concurrent-race-slug/`
+      const raceWtPath = sb.store.paths.worktreeDir('finish-cli-proj', 'concurrent-race-slug');
+      await fs.writeFile(path.join(raceWtPath, 'feature.txt'), 'unmerged-work\n', 'utf8');
+      await runGit(raceWtPath, ['add', 'feature.txt']);
+      await runGit(raceWtPath, ['commit', '-m', 'sync(concurrent-race-slug): synced on branch']);
+      const raceBranchSha = (await runGit(raceWtPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+      // Calling `specovo-bot finish` BEFORE merging into `develop` MUST fail closed without deleting worktree or branch!
+      const prematureFinish = await botControl.executeArgs(raceWinnerClaims, [
+        'finish',
+        '--branch',
+        'develop',
+      ]);
+      expect(prematureFinish.ok).toBe(false);
+      expect(prematureFinish.stderr).toContain('has not been merged into "develop" yet');
+      expect(prematureFinish.stderr).toContain('--no-merge');
+      await expect(fs.access(raceWtPath)).resolves.toBeUndefined();
+
+      // Calling `specovo-bot finish --no-merge` deletes `<worktree>`, preserves `specovo/concurrent-race-slug`,
+      // transitions to `stage: "finished"`, and broadcasts turquoise `Finished`!
+      const broadcastsBeforeNoMerge = sb.feishu.dmMessages.length;
+      const noMergeFinish = await botControl.executeArgs(raceWinnerClaims, [
+        'finish',
+        '--no-merge',
+      ]);
+      expect(noMergeFinish.ok).toBe(true);
+      expect(JSON.parse(noMergeFinish.stdout)).toEqual({
+        ok: true,
+        workflow: 'concurrent-race-slug',
+        stage: 'finished',
+        branch: 'specovo/concurrent-race-slug',
+        commitSha: raceBranchSha,
+      });
+      await expect(fs.access(raceWtPath)).rejects.toThrow();
+      expect(
+        (
+          await runGit(sb.targetRepoPath, [
+            'rev-parse',
+            'refs/heads/specovo/concurrent-race-slug',
+          ])
+        ).stdout.trim(),
+      ).toBe(raceBranchSha);
+      expect(
+        sb.store.readWorkflowState('finish-cli-proj', 'concurrent-race-slug').stage,
+      ).toBe('finished');
+      expect(sb.feishu.dmMessages.length).toBe(broadcastsBeforeNoMerge + 1);
+      const finishedBroadcastCard = sb.feishu.cards.get(
+        sb.feishu.dmMessages.at(-1)!.cardId,
+      );
+      expect(JSON.stringify(finishedBroadcastCard)).toContain('Finished');
+      expect(JSON.stringify(finishedBroadcastCard)).toContain('specovo/concurrent-race-slug');
+
+      // Calling `specovo-bot finish` without `--workflow` in the now-idle thread fails closed and hints `--workflow concurrent-race-slug`
+      const missingWfAfterNoMerge = await botControl.executeArgs(raceWinnerClaims, [
+        'finish',
+        '--branch',
+        'develop',
+      ]);
+      expect(missingWfAfterNoMerge.ok).toBe(false);
+      expect(missingWfAfterNoMerge.stderr).toContain('--workflow <slug>');
+      expect(missingWfAfterNoMerge.stderr).toContain('--workflow concurrent-race-slug');
+
+      // Now merge `specovo/concurrent-race-slug` into `develop` in Git and upgrade `finished -> merged` from another thread!
+      await runGit(sb.targetRepoPath, ['checkout', 'develop']);
+      await runGit(sb.targetRepoPath, [
+        'merge',
+        '--no-ff',
+        '-m',
+        'Merge specovo/concurrent-race-slug',
+        'specovo/concurrent-race-slug',
+      ]);
+      const landedMergeSha = (await runGit(sb.targetRepoPath, ['rev-parse', 'HEAD'])).stdout.trim();
+
+      const upgradeToMerged = await botControl.executeArgs(raceLoserClaims, [
+        'finish',
+        '--workflow',
+        'concurrent-race-slug',
+        '--branch',
+        'develop',
+      ]);
+      expect(upgradeToMerged.ok).toBe(true);
+      expect(JSON.parse(upgradeToMerged.stdout)).toEqual({
+        ok: true,
+        project: 'finish-cli-proj',
+        workflow: 'concurrent-race-slug',
+        stage: 'merged',
+        targetBranch: 'develop',
+        commitSha: landedMergeSha,
+        crossThread: true,
+      });
+      expect(
+        sb.store.readWorkflowState('finish-cli-proj', 'concurrent-race-slug').stage,
+      ).toBe('merged');
+      const branchCheckAfterUpgrade = await runGit(
+        sb.targetRepoPath,
+        ['rev-parse', '--verify', 'refs/heads/specovo/concurrent-race-slug'],
+        { allowFailure: true },
+      );
+      expect(branchCheckAfterUpgrade.exitCode).not.toBe(0);
       expect(JSON.parse(compatFinish.stdout)).toMatchObject({
         ok: true,
         workflow: 'compat-commit-wf',

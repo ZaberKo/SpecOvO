@@ -8,7 +8,9 @@ import {
 
 export interface MergedDeliveryCardInput {
   readonly slug: string;
+  readonly mode?: "merged" | "finished";
   readonly title?: string;
+  readonly branch?: string;
   readonly targetBranch?: string;
   readonly codeCommitSha?: string;
   readonly requesterLabel?: string;
@@ -17,11 +19,15 @@ export interface MergedDeliveryCardInput {
 
 /**
  * Builds the headerless pure-white Linear-grade CardKit JSON 2.0 (`"schema": "2.0"`)
- * Merged Delivery broadcast card posted to main group chat upon `specovo-bot finish`.
+ * delivery broadcast card (`Merged` on target-branch merge, or `Finished` on `--no-merge`
+ * branch-preserving closeout) posted to main group chat upon `specovo-bot finish`.
  */
 export function buildMergedDeliveryCard(
   params: MergedDeliveryCardInput,
 ): CardKitV2Card {
+  const isFinishedMode = params.mode === "finished";
+  const badgeLabel = isFinishedMode ? "Finished" : "Merged";
+  const badgeColor = isFinishedMode ? "turquoise" : "green";
   const safeSlug = escapeCardMarkdownText(params.slug);
   const cleanTitle = params.title?.trim();
   const titleMarkdown =
@@ -30,8 +36,11 @@ export function buildMergedDeliveryCard(
       : `**\`${safeSlug}\`**`;
 
   const metaParts: string[] = [];
-  if (params.targetBranch?.trim()) {
-    metaParts.push(`\`${escapeCardMarkdownText(params.targetBranch.trim())}\``);
+  const primaryRef = isFinishedMode
+    ? params.branch?.trim() || `specovo/${params.slug}`
+    : params.targetBranch?.trim();
+  if (primaryRef) {
+    metaParts.push(`\`${escapeCardMarkdownText(primaryRef)}\``);
   }
   if (params.codeCommitSha?.trim()) {
     metaParts.push(`\`${escapeCardMarkdownText(params.codeCommitSha.trim().slice(0, 7))}\``);
@@ -50,7 +59,7 @@ export function buildMergedDeliveryCard(
       width_mode: "fill",
       update_multi: true,
       summary: {
-        content: `Merged: ${cleanTitle || params.slug}`,
+        content: `${badgeLabel}: ${cleanTitle || params.slug}`,
       },
     },
     body: {
@@ -85,7 +94,7 @@ export function buildMergedDeliveryCard(
                   tag: "markdown",
                   element_id: "mrg_badge",
                   text_align: "right",
-                  content: formatMarkdownTextTag("Merged", "green"),
+                  content: formatMarkdownTextTag(badgeLabel, badgeColor),
                 },
               ],
             },

@@ -888,9 +888,11 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
     const prevProof = process.env.SPECOVO_PROOF_ARTIFACTS_DIR;
     const prevScratch = process.env.SPECOVO_SCRATCH_DIR;
     const prevArtifacts = process.env.SPECOVO_ARTIFACTS_DIR;
+    const prevWfSlug = process.env.SPECOVO_WORKFLOW_SLUG;
     process.env.SPECOVO_PROOF_ARTIFACTS_DIR = '/host/stale-proof';
     process.env.SPECOVO_SCRATCH_DIR = '/host/stale-scratch';
     process.env.SPECOVO_ARTIFACTS_DIR = '/host/wrong-project-artifacts';
+    process.env.SPECOVO_WORKFLOW_SLUG = 'host-stale-slug';
     let wt: Awaited<ReturnType<typeof manager.provisionWorktree>>;
     try {
       wt = await manager.provisionWorktree({ project: projectA, slug: 'scratch-flow' });
@@ -909,8 +911,17 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       expect(specWithAmbient.env.SPECOVO_ARTIFACTS_DIR).toBe(
         store.paths.artifactsRootDir('project-a'),
       );
+      expect(specWithAmbient.env.SPECOVO_WORKFLOW_SLUG).toBe('scratch-flow');
       expect(specWithAmbient.env.SPECOVO_PROOF_ARTIFACTS_DIR).toBeUndefined();
       expect(specWithAmbient.env.SPECOVO_SCRATCH_DIR).toBeUndefined();
+
+      const idleSpec = await sandbox.buildCommandSpec({
+        specovoHome,
+        project: projectA,
+        callerRole: 'orchestrator',
+        command: 'true',
+      });
+      expect(idleSpec.env.SPECOVO_WORKFLOW_SLUG).toBeUndefined();
     } finally {
       if (prevProof === undefined) delete process.env.SPECOVO_PROOF_ARTIFACTS_DIR;
       else process.env.SPECOVO_PROOF_ARTIFACTS_DIR = prevProof;
@@ -918,6 +929,8 @@ describe('Lightweight Per-Project BwrapSandbox (Task 2.2)', () => {
       else process.env.SPECOVO_SCRATCH_DIR = prevScratch;
       if (prevArtifacts === undefined) delete process.env.SPECOVO_ARTIFACTS_DIR;
       else process.env.SPECOVO_ARTIFACTS_DIR = prevArtifacts;
+      if (prevWfSlug === undefined) delete process.env.SPECOVO_WORKFLOW_SLUG;
+      else process.env.SPECOVO_WORKFLOW_SLUG = prevWfSlug;
     }
 
     const task: ExecutionChangeState = {

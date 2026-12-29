@@ -1191,10 +1191,16 @@ export async function collectProjectGitGraphSnapshot(
         activeTouchedFilesBySlug.set(task.slug, touched);
       }
     } else {
-      // Terminal workflows (`merged`, `reverted`, `abandoned`): compute `[codeBaseSha..codeCommitSha]` span.
-      const verifiedCommitSha = task.codeCommitSha?.trim()
-        ? await getRefSha(repoPath, task.codeCommitSha.trim())
-        : null;
+      // Terminal workflows (`merged`, `finished`, `reverted`, `abandoned`): compute `[codeBaseSha..tipSha]` span.
+      const preservedBranchTip =
+        task.stage === 'finished' && branchName
+          ? await getRefSha(repoPath, `refs/heads/${branchName}`)
+          : null;
+      const verifiedCommitSha =
+        preservedBranchTip ||
+        (task.codeCommitSha?.trim()
+          ? await getRefSha(repoPath, task.codeCommitSha.trim())
+          : null);
       const verifiedBaseSha = task.codeBaseSha?.trim()
         ? await getRefSha(repoPath, task.codeBaseSha.trim())
         : null;
@@ -1202,7 +1208,12 @@ export async function collectProjectGitGraphSnapshot(
         ? await getRefSha(repoPath, task.revertCodeCommitSha.trim())
         : null;
 
-      if (verifiedCommitSha) extraLogTips.add(verifiedCommitSha);
+      if (verifiedCommitSha) {
+        extraLogTips.add(verifiedCommitSha);
+        if (task.stage === 'finished') {
+          headSha = verifiedCommitSha;
+        }
+      }
       if (verifiedBaseSha) extraLogTips.add(verifiedBaseSha);
       if (verifiedRevertSha) extraLogTips.add(verifiedRevertSha);
 

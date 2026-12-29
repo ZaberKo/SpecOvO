@@ -102,6 +102,7 @@ export class GateWorkflowEngine {
   private readonly threadAnchorsByThread = new Map<string, string>();
   private readonly streamingCards: ThreadStreamingCardRegistry;
   private readonly taskQueues = new Map<string, Promise<void>>();
+  private readonly startingSlugs = new Set<string>();
   private readonly inflight = new Set<Promise<unknown>>();
   private readonly failures: WorkflowJobFailure[] = [];
   private disposed = false;
@@ -465,49 +466,69 @@ export class GateWorkflowEngine {
     assertSafeIdentifier(input.projectId, 'projectId');
     assertSafeIdentifier(input.slug, 'slug');
     const project = this.store.readProjectConfig(input.projectId);
-    if (this.store.listWorkflowSlugs(project.name).includes(input.slug)) {
-      throw new WorkflowError('INVALID_STAGE', `Workflow "${input.slug}" already exists.`);
+    const slugLockKey = `${project.name}:${input.slug}`;
+    if (this.startingSlugs.has(slugLockKey)) {
+      throw new WorkflowError(
+        'INVALID_STAGE',
+        `Workflow slug "${input.slug}" is already being initialized in project "${project.name}". Choose a different semantic slug.`,
+      );
     }
+    this.startingSlugs.add(slugLockKey);
 
-    return this.enqueueTaskJob(project.name, input.slug, 'intake', async () => {
-      const provision = await this.worktreeManager.provisionWorktree({
+    try {
+      await this.worktreeManager.assertWorkflowSlugAvailable({
         project,
         slug: input.slug,
         ...(input.baseRef ? { baseRef: input.baseRef } : {}),
-        ...(input.plannedCapabilities
-          ? { plannedCapabilities: input.plannedCapabilities }
-          : {}),
       });
-      const nowIso = this.nowFn().toISOString();
-      const task = this.store.writeWorkflowState({
-        slug: input.slug,
-        project: project.name,
-        ...(input.title ? { title: input.title } : {}),
-        threadId: input.threadId,
-        requesterId: input.requesterId,
-        ...(input.requesterName ? { requesterName: input.requesterName } : {}),
-        stage: 'intake',
-        branch: provision.branch,
-        codeBaseRef: provision.baseRef,
-        codeBaseSha: provision.baseCommitSha,
-        ...(provision.targetBranch ? { codeTargetBranch: provision.targetBranch } : {}),
-        revisionRound: 0,
-        flaggedDecisions: [],
-        checkedDecisions: [],
-        approvalState: {},
-        ...(provision.overlaps.length > 0
-          ? { overlappingSlugs: provision.overlaps.map((o) => o.siblingSlug) }
-          : {}),
-        createdAt: nowIso,
-        updatedAt: nowIso,
+
+      return await this.enqueueTaskJob(project.name, input.slug, 'intake', async () => {
+        await this.worktreeManager.assertWorkflowSlugAvailable({
+          project,
+          slug: input.slug,
+          ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+        });
+        const provision = await this.worktreeManager.provisionWorktree({
+          project,
+          slug: input.slug,
+          ...(input.baseRef ? { baseRef: input.baseRef } : {}),
+          ...(input.plannedCapabilities
+            ? { plannedCapabilities: input.plannedCapabilities }
+            : {}),
+        });
+        const nowIso = this.nowFn().toISOString();
+        const task = this.store.writeWorkflowState({
+          slug: input.slug,
+          project: project.name,
+          ...(input.title ? { title: input.title } : {}),
+          threadId: input.threadId,
+          requesterId: input.requesterId,
+          ...(input.requesterName ? { requesterName: input.requesterName } : {}),
+          stage: 'intake',
+          branch: provision.branch,
+          codeBaseRef: provision.baseRef,
+          codeBaseSha: provision.baseCommitSha,
+          ...(provision.targetBranch ? { codeTargetBranch: provision.targetBranch } : {}),
+          revisionRound: 0,
+          flaggedDecisions: [],
+          checkedDecisions: [],
+          approvalState: {},
+          ...(provision.overlaps.length > 0
+            ? { overlappingSlugs: provision.overlaps.map((o) => o.siblingSlug) }
+            : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+        this.registerThreadAnchor(project.name, input.slug, input.rootMessageId);
+        await this.progressLifecycle.updateProgressCard(project.name, input.slug, {
+          stage: 'intake',
+        });
+        await this.syncTaskOutbound(project.name, input.slug);
+        return task;
       });
-      this.registerThreadAnchor(project.name, input.slug, input.rootMessageId);
-      await this.progressLifecycle.updateProgressCard(project.name, input.slug, {
-        stage: 'intake',
-      });
-      await this.syncTaskOutbound(project.name, input.slug);
-      return task;
-    });
+    } finally {
+      this.startingSlugs.delete(slugLockKey);
+    }
   }
 
   public async setWorkflowStage(input: {
@@ -676,6 +697,8 @@ export class GateWorkflowEngine {
     operatorId: string;
     targetBranch?: string;
     commitSha?: string;
+    noMerge?: boolean;
+    allowGlobalAdmin?: boolean;
   }): Promise<WorkflowState> {
     return this.closeoutLifecycle.finishWorkflow(input);
   }

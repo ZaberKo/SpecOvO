@@ -160,6 +160,7 @@ export class BotControlServer {
       command?: unknown;
       stage?: unknown;
       note?: unknown;
+      workflow?: unknown;
     };
     try {
       parsed = JSON.parse(line) as {
@@ -168,6 +169,7 @@ export class BotControlServer {
         command?: unknown;
         stage?: unknown;
         note?: unknown;
+        workflow?: unknown;
       };
     } catch {
       return { ok: false, stdout: '', stderr: 'Malformed control request.' };
@@ -179,13 +181,16 @@ export class BotControlServer {
     if (!claims) {
       return { ok: false, stdout: '', stderr: 'Invalid or expired turn token.' };
     }
-    if (parsed.command === 'stage') {
+    if (parsed.command === 'stage' && !Array.isArray(parsed.argv)) {
       const stageArgs: string[] = [];
       if (typeof parsed.stage === 'string' && parsed.stage.trim()) {
         stageArgs.push(parsed.stage.trim());
       }
       if (typeof parsed.note === 'string' && parsed.note.trim()) {
         stageArgs.push('--note', parsed.note.trim());
+      }
+      if (typeof parsed.workflow === 'string' && parsed.workflow.trim()) {
+        stageArgs.push('--workflow', parsed.workflow.trim());
       }
       return this.executeArgs(claims, ['stage', ...stageArgs]);
     }
