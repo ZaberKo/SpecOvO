@@ -1623,7 +1623,7 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(
         finalSubPanels[0]!.elements.filter((el) => el.tag === "collapsible_panel"),
       ).toHaveLength(3);
-      expect(JSON.stringify(finalSubPanels[0]!)).toContain("send_message → orchestrator");
+      expect(JSON.stringify(finalSubPanels[0]!)).toContain("send_message → Orchestrator");
       expect(finalSubPanels[1]!.expanded).toBe(false);
       expect(finalSubPanels[1]!.header.title.content).toContain("✓ Subagent a3f9k2 ·");
       // Final Chinese answer is rendered on the white canvas

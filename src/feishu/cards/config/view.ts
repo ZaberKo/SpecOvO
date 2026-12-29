@@ -291,7 +291,7 @@ function buildWorkflowActivityElement(params: {
                 value: "true",
               },
               {
-                text: { tag: "plain_text", content: "Waiting spinner only" },
+                text: { tag: "plain_text", content: "Compact live progress" },
                 value: "false",
               },
             ],

@@ -40,6 +40,8 @@ import {
   type ConfigRoleKey,
 } from "./view.js";
 
+export const DEFAULT_CONFIG_CLOSE_DELETE_DELAY_MS = 150;
+
 export interface ConfigPanelControllerOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
@@ -47,6 +49,12 @@ export interface ConfigPanelControllerOptions {
   /** Optional override for host `~/.pi/agent/auth.json` path (pass `null` to disable host fallback). */
   readonly piAuthPath?: string | null;
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * Delay (ms) after returning the `cfg.close` `card.action.trigger` ACK before deleting the
+   * triggering message (`ephemeral/v1/delete` or `im.message.delete`) so Feishu completes the
+   * callback RPC before the message vanishes. Default: `150`.
+   */
+  readonly closeDeleteDelayMs?: number;
   readonly onConfigUpdated?: (info: {
     readonly scope: ConfigCardScope;
     readonly projectId?: string;
@@ -62,8 +70,10 @@ export class ConfigPanelController {
   private readonly store: SpecovoStore;
   private readonly getClient: (projectId?: string) => FeishuSdkClient;
   private readonly catalog: ConfigProviderCatalog;
+  private readonly closeDeleteDelayMs: number;
   private readonly onConfigUpdated?: ConfigPanelControllerOptions["onConfigUpdated"];
   private readonly activeEphemeralMessages = new Map<string, string>();
+  private readonly pendingCloseDeletes = new Set<Promise<void>>();
 
   public constructor(options: ConfigPanelControllerOptions) {
     this.store = options.store;
@@ -75,7 +85,18 @@ export class ConfigPanelController {
         piAuthPath: options.piAuthPath,
         env: options.env,
       });
+    this.closeDeleteDelayMs = Math.max(
+      0,
+      options.closeDeleteDelayMs ?? DEFAULT_CONFIG_CLOSE_DELETE_DELAY_MS,
+    );
     this.onConfigUpdated = options.onConfigUpdated;
+  }
+
+  public async flushPendingCloseDeletes(): Promise<void> {
+    if (this.pendingCloseDeletes.size === 0) {
+      return;
+    }
+    await Promise.all([...this.pendingCloseDeletes]);
   }
 
   public buildGlobalConfigCard(viewState?: ConfigCardViewState): CardKitV2Card {
@@ -326,21 +347,52 @@ export class ConfigPanelController {
           toast: { type: "error", content: closeAuthErr },
         };
       }
-      const openMessageId = event.context?.open_message_id?.trim();
-      if (openMessageId) {
+      const targetOpener = openedByOpenId ?? operatorId;
+      const ephemeralKey =
+        ephemeral && scope === "project" && projectId && targetOpener
+          ? `${projectId}:${targetOpener}`
+          : undefined;
+      const trackedMessageId = ephemeralKey
+        ? this.activeEphemeralMessages.get(ephemeralKey)
+        : undefined;
+      if (ephemeralKey && trackedMessageId) {
+        this.activeEphemeralMessages.delete(ephemeralKey);
+      }
+      const topLevelOpenMessageId =
+        typeof (event as { open_message_id?: unknown }).open_message_id === "string"
+          ? ((event as { open_message_id: string }).open_message_id.trim() || undefined)
+          : undefined;
+      const contextOpenMessageId = event.context?.open_message_id?.trim() || undefined;
+      const candidateMessageIds = [
+        ...new Set(
+          [contextOpenMessageId, topLevelOpenMessageId, trackedMessageId].filter(
+            (id): id is string => Boolean(id),
+          ),
+        ),
+      ];
+
+      if (candidateMessageIds.length > 0) {
         const client = this.getClient(scope === "project" ? projectId : undefined);
-        if (ephemeral) {
-          await tryDeleteEphemeralCard(client, openMessageId);
-          if (scope === "project" && projectId) {
-            const targetOpener = openedByOpenId ?? operatorId;
-            const ephemeralKey = `${projectId}:${targetOpener}`;
-            if (this.activeEphemeralMessages.get(ephemeralKey) === openMessageId) {
-              this.activeEphemeralMessages.delete(ephemeralKey);
+        const deleteTask = new Promise<void>((resolve) => {
+          const timer = setTimeout(async () => {
+            try {
+              for (const msgId of candidateMessageIds) {
+                if (ephemeral) {
+                  await tryDeleteEphemeralCard(client, msgId);
+                } else {
+                  await tryDeleteMessage(client, msgId);
+                }
+              }
+            } finally {
+              resolve();
             }
-          }
-        } else {
-          await tryDeleteMessage(client, openMessageId);
-        }
+          }, this.closeDeleteDelayMs);
+          timer.unref?.();
+        });
+        this.pendingCloseDeletes.add(deleteTask);
+        void deleteTask.finally(() => {
+          this.pendingCloseDeletes.delete(deleteTask);
+        });
       }
       return {
         toast: {

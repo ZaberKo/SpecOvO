@@ -2353,7 +2353,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(unauthorizedClose.toast?.type).toBe("error");
     expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId]);
 
-    // 4. Opener (`ou_member_1`) closes their ephemeral Config Card -> deletes via `POST /open-apis/ephemeral/v1/delete`
+    // 4. Opener (`ou_member_1`) closes their ephemeral Config Card -> ACKs callback FIRST, then asynchronously deletes via `POST /open-apis/ephemeral/v1/delete`
     const openerClose = await configPanel.handleCardAction({
       operator: { open_id: "ou_member_1" },
       context: { open_message_id: memberSecondEphem.messageId },
@@ -2363,10 +2363,13 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       type: "info",
       content: "Closed Project Config Card.",
     });
+    // Synchronous callback ACK MUST return BEFORE `ephemeral/v1/delete` fires so Feishu never errors on a pre-deleted message!
+    expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId]);
+    await configPanel.flushPendingCloseDeletes();
     expect(mock.deletedEphemeralIds).toEqual([memberEphem.messageId, memberSecondEphem.messageId]);
     expect(mock.deletedMessageIds).toEqual([]);
 
-    // 5. Non-ephemeral card close fallback (`client.request(DELETE /open-apis/im/v1/messages/...)`) still works cleanly
+    // 5. Non-ephemeral card close fallback (`client.request(DELETE /open-apis/im/v1/messages/...)`) also deletes post-ACK cleanly
     const requestFallbackDeleted: string[] = [];
     const fallbackClient = {
       request: async (req: { method: string; url: string }) => {
@@ -2380,6 +2383,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     const fallbackController = new ConfigPanelController({
       store,
       getClient: () => fallbackClient,
+      closeDeleteDelayMs: 5,
     });
     const maintClose = await fallbackController.handleCardAction({
       operator: { open_id: "ou_maint_a" },
@@ -2397,6 +2401,8 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       type: "info",
       content: "Closed Project Config Card.",
     });
+    expect(requestFallbackDeleted).toEqual([]);
+    await fallbackController.flushPendingCloseDeletes();
     expect(requestFallbackDeleted).toEqual(["/open-apis/im/v1/messages/om_temp_cfg_2"]);
   });
 
@@ -3288,9 +3294,10 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
       "w_act",
     ) as CardKitV2SelectStatic;
     expect(memberActivitySelect?.disabled).toBe(true);
+    expect(JSON.stringify(memberActivitySelect)).toContain("Compact live progress");
     expect(findElementById(memberCard.body.elements, "btn_cfg_save")).toBeUndefined();
 
-    // Maintainer switches Agent Activity to "false" ("Waiting spinner only")
+    // Maintainer switches Agent Activity to "false" ("Compact live progress")
     const saveFalseResp = await controller.handleCardAction({
       operator: { open_id: "ou_maint_a" },
       action: {

@@ -376,8 +376,82 @@ function buildStopButtonElement(
   };
 }
 
+export const MAX_COMPACT_RECENT_STEPS = 4;
+
+function sanitizeInlineCodeArg(raw: string): string {
+  const singleLine = raw.replace(/\s+/g, " ").replace(/`/g, "'").trim();
+  return clipSingleLine(singleLine, 70);
+}
+
+function deriveCompactToolParts(step: StreamingToolBlock): {
+  readonly label: string;
+  readonly arg?: string;
+} {
+  if (step.compactToolLabel?.trim()) {
+    return {
+      label: step.compactToolLabel.trim(),
+      ...(step.compactArg?.trim() ? { arg: step.compactArg.trim() } : {}),
+    };
+  }
+  const stripped = step.title
+    .replace(/^[⋯✓✗●■✕]\s*/, "")
+    .replace(/\s*·\s*\d+(?:\.\d+)?(?:ms|s|m(?:\s*\d+s)?)$/, "")
+    .trim();
+  if (stripped.startsWith("$ ")) {
+    const cmd = stripped.slice(2).trim();
+    return {
+      label: "bash",
+      ...(cmd ? { arg: cmd } : {}),
+    };
+  }
+  if (stripped.startsWith("send_message")) {
+    const arrowMatch = /^send_message\s*→\s*(.+)$/.exec(stripped);
+    const rawTarget = arrowMatch?.[1]?.trim() ?? "";
+    const target =
+      !rawTarget || rawTarget.toLowerCase() === "main" || rawTarget.toLowerCase() === "orchestrator"
+        ? "Orchestrator"
+        : rawTarget;
+    return { label: `send_message → ${target}` };
+  }
+  const cleanName = step.toolName.trim();
+  if (cleanName && stripped.startsWith(cleanName)) {
+    const rest = stripped.slice(cleanName.length).trim();
+    if (cleanName === "subagent_status" && (!rest || rest === "(all)")) {
+      return { label: "subagent_status (all)" };
+    }
+    return {
+      label: cleanName,
+      ...(rest ? { arg: rest } : {}),
+    };
+  }
+  return { label: cleanName || stripped || "tool" };
+}
+
+function formatCompactStepMarkdown(
+  step: StreamingThinkingBlock | StreamingToolBlock,
+  mode: "history" | "active",
+): string {
+  if (step.kind === "thinking") {
+    return mode === "active" || step.status === "streaming"
+      ? "<font color='grey'>Thinking…</font>"
+      : "<font color='grey'>✓ Thought</font>";
+  }
+  const parts = deriveCompactToolParts(step);
+  const safeLabel = escapeCardMarkdownText(parts.label);
+  const safeArg = parts.arg ? sanitizeInlineCodeArg(parts.arg) : "";
+  const argSpan = safeArg ? ` \`${safeArg}\`` : "";
+
+  if (mode === "active") {
+    return `<font color='grey'>${safeLabel}</font>${argSpan}`;
+  }
+  if (step.status === "error") {
+    return `<font color='red'>✗ ${safeLabel}</font>${argSpan}`;
+  }
+  return `<font color='grey'>✓ ${safeLabel}</font>${argSpan}`;
+}
+
 /**
- * Reusable horizontal spinning waiting bar (`[ ⟳ Working… ]`, plus inline `[ Stop ]`
+ * Reusable horizontal spinning waiting bar (`[ ⟳ <markdown> ]`, plus inline `[ Stop ]`
  * when used as the root turn footer with `rowElementId: "str_stop_row"`).
  */
 function buildWaitingActivityRow(params: {
@@ -387,8 +461,12 @@ function buildWaitingActivityRow(params: {
   readonly spinnerImgKey?: string;
   readonly stopActionPayload?: Record<string, unknown>;
   readonly statusLabel?: string;
+  readonly statusMarkdown?: string;
 }): CardKitV2NonFormElement {
   const label = params.statusLabel?.trim() || "Working…";
+  const markdownContent =
+    params.statusMarkdown?.trim() ||
+    `<font color='grey'>${escapeCardMarkdownText(label)}</font>`;
   const columns: CardKitV2Column[] = [
     {
       tag: "column",
@@ -411,7 +489,7 @@ function buildWaitingActivityRow(params: {
           tag: "markdown",
           element_id: params.textElementId,
           text_size: "notation",
-          content: `<font color='grey'>${escapeCardMarkdownText(label)}</font>`,
+          content: markdownContent,
         },
       ],
     },
@@ -434,6 +512,83 @@ function buildWaitingActivityRow(params: {
     horizontal_spacing: "small",
     columns,
   };
+}
+
+/**
+ * Builds the borderless 4-line rolling live progress ticker for `showActivity === false`:
+ * - optional `<font color='grey'>… N earlier step(s)</font>` overflow counter,
+ * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent non-expandable 1-line steps,
+ * - bottom horizontal spinning active row (`⟳ <active step>` + optional `[ Stop ]`).
+ */
+function buildCompactRollingActivityElements(params: {
+  readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
+  readonly historyElementId: string;
+  readonly rowElementId: string;
+  readonly iconElementId: string;
+  readonly textElementId: string;
+  readonly spinnerImgKey?: string;
+  readonly stopActionPayload?: Record<string, unknown>;
+  readonly fallbackActiveMarkdown?: string;
+}): CardKitV2NonFormElement[] {
+  const { steps } = params;
+  const isStepActive = (
+    step: StreamingThinkingBlock | StreamingToolBlock,
+  ): boolean =>
+    step.kind === "thinking"
+      ? step.status === "streaming"
+      : step.status === "running";
+
+  let activeIdx = -1;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (isStepActive(steps[i]!)) {
+      activeIdx = i;
+      break;
+    }
+  }
+
+  const activeMarkdown =
+    activeIdx >= 0
+      ? formatCompactStepMarkdown(steps[activeIdx]!, "active")
+      : params.fallbackActiveMarkdown ?? "<font color='grey'>Working…</font>";
+
+  const priorSteps =
+    activeIdx >= 0 ? steps.filter((_, idx) => idx !== activeIdx) : steps;
+  const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
+  const visiblePrior = priorSteps.slice(-maxHistoryRows);
+  const hiddenCount = priorSteps.length - visiblePrior.length;
+
+  const historyLines: string[] = [];
+  if (hiddenCount > 0) {
+    historyLines.push(
+      `<font color='grey'>… ${hiddenCount} earlier ${hiddenCount === 1 ? "step" : "steps"}</font>`,
+    );
+  }
+  for (const step of visiblePrior) {
+    historyLines.push(formatCompactStepMarkdown(step, "history"));
+  }
+
+  const out: CardKitV2NonFormElement[] = [];
+  if (historyLines.length > 0) {
+    out.push({
+      tag: "markdown",
+      element_id: params.historyElementId,
+      text_size: "notation",
+      content: neutralizeNonFeishuMarkdownImages(historyLines.join("\n")),
+    });
+  }
+  out.push(
+    buildWaitingActivityRow({
+      rowElementId: params.rowElementId,
+      iconElementId: params.iconElementId,
+      textElementId: params.textElementId,
+      spinnerImgKey: params.spinnerImgKey,
+      ...(params.stopActionPayload
+        ? { stopActionPayload: params.stopActionPayload }
+        : {}),
+      statusMarkdown: neutralizeNonFeishuMarkdownImages(activeMarkdown),
+    }),
+  );
+  return out;
 }
 
 interface BlockRenderTuning {
@@ -613,6 +768,23 @@ function renderSubagentBlock(
       hasMiddleActivityElements = true;
     }
   } else if (isStreamingPhase && block.status === "running") {
+    if (hasPromptElement) {
+      innerElements.push({
+        tag: "hr",
+        element_id: claimUniqueId(
+          alloc,
+          `sa_whr_${saSuffix}`,
+          "sa_whr",
+          () => alloc.subagentCounter++,
+        ),
+      });
+    }
+    const histId = claimUniqueId(
+      alloc,
+      `sa_wh_${saSuffix}`,
+      "sa_wh",
+      () => alloc.subagentCounter++,
+    );
     const rowId = claimUniqueId(
       alloc,
       `sa_wt_${saSuffix}`,
@@ -632,7 +804,9 @@ function renderSubagentBlock(
       () => alloc.subagentCounter++,
     );
     innerElements.push(
-      buildWaitingActivityRow({
+      ...buildCompactRollingActivityElements({
+        steps: block.children,
+        historyElementId: histId,
         rowElementId: rowId,
         iconElementId: iconId,
         textElementId: txtId,
@@ -1021,12 +1195,14 @@ function buildElementsFromBlocks(params: {
       continue;
     }
     const block = rawBlocks[i]!;
+    if (!showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+      continue;
+    }
     if (isActiveRootBlock(block)) {
       continue;
     }
     if (
-      block.kind === "thinking" ||
-      block.kind === "tool" ||
+      (showActivity && (block.kind === "thinking" || block.kind === "tool")) ||
       block.kind === "subagent"
     ) {
       if (i === rawBlocks.length - 1 && !hasAnyActiveKeptRootBlock()) {
@@ -1048,6 +1224,9 @@ function buildElementsFromBlocks(params: {
         continue;
       }
       const block = rawBlocks[i]!;
+      if (!showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+        continue;
+      }
       if (isActiveRootBlock(block)) {
         continue;
       }
@@ -1133,6 +1312,9 @@ function buildElementsFromBlocks(params: {
       continue;
     }
     const block = rawBlocks[i]!;
+    if (!showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+      continue;
+    }
     if (isActiveRootBlock(block)) {
       continue;
     }
@@ -1190,7 +1372,11 @@ function buildElementsFromBlocks(params: {
       if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
         continue;
       }
-      coalescedRoot.push(rawBlocks[i]!);
+      const block = rawBlocks[i]!;
+      if (!showActivity && (block.kind === "thinking" || block.kind === "tool")) {
+        continue;
+      }
+      coalescedRoot.push(block);
       keptRootIndices.delete(i);
       elements = renderCurrent();
     }
@@ -1271,9 +1457,38 @@ export function buildStreamingReplyCard(
   const effectiveStreamingMode = state.streamingMode ?? isStreaming;
   const includeStopButton = isStreaming && state.stopActionPayload !== undefined;
 
-  let footerElement: CardKitV2Element | undefined;
+  let footerElements: CardKitV2Element[] = [];
   if (!showActivity && isStreaming) {
-    footerElement = buildWaitingActivityRow({
+    const rootActivitySteps: (StreamingThinkingBlock | StreamingToolBlock)[] = [];
+    const runningSubagents: StreamingSubagentBlock[] = [];
+    if (state.blocks) {
+      for (const b of state.blocks) {
+        if (b.kind === "thinking" || b.kind === "tool") {
+          rootActivitySteps.push(b);
+        } else if (b.kind === "subagent" && b.status === "running") {
+          runningSubagents.push(b);
+        }
+      }
+    }
+    let fallbackActiveMarkdown = "<font color='grey'>Working…</font>";
+    if (runningSubagents.length === 1) {
+      const sid = runningSubagents[0]!.subagentId.trim();
+      fallbackActiveMarkdown = sid
+        ? `<font color='grey'>Waiting for Subagent</font> \`${sanitizeInlineCodeArg(sid)}\`<font color='grey'>…</font>`
+        : "<font color='grey'>Waiting for Subagent…</font>";
+    } else if (runningSubagents.length > 1) {
+      const ids = runningSubagents
+        .map((s) => s.subagentId.trim())
+        .filter(Boolean);
+      fallbackActiveMarkdown =
+        ids.length > 0
+          ? `<font color='grey'>Waiting for ${runningSubagents.length} Subagents (</font>\`${sanitizeInlineCodeArg(ids.join(", "))}\`<font color='grey'>)…</font>`
+          : `<font color='grey'>Waiting for ${runningSubagents.length} Subagents…</font>`;
+    }
+
+    footerElements = buildCompactRollingActivityElements({
+      steps: rootActivitySteps,
+      historyElementId: "str_wait_hst",
       rowElementId: "str_stop_row",
       iconElementId: "str_wait_ico",
       textElementId: "str_wait_txt",
@@ -1281,17 +1496,20 @@ export function buildStreamingReplyCard(
       ...(includeStopButton && state.stopActionPayload
         ? { stopActionPayload: state.stopActionPayload }
         : {}),
+      fallbackActiveMarkdown,
     });
   } else if (includeStopButton && state.stopActionPayload) {
-    footerElement = buildStopActionRow(state.stopActionPayload);
+    footerElements = [buildStopActionRow(state.stopActionPayload)];
   }
 
-  const reservedFooterTagNodes = footerElement
-    ? countCardKitTagNodes(footerElement)
-    : 0;
-  const reservedFooterBytes = footerElement
-    ? Buffer.byteLength(JSON.stringify(footerElement), "utf8")
-    : 0;
+  const reservedFooterTagNodes = footerElements.reduce(
+    (sum, el) => sum + countCardKitTagNodes(el),
+    0,
+  );
+  const reservedFooterBytes =
+    footerElements.length > 0
+      ? Buffer.byteLength(JSON.stringify(footerElements), "utf8")
+      : 0;
 
   let elements: CardKitV2Element[] = [];
 
@@ -1408,8 +1626,8 @@ export function buildStreamingReplyCard(
     });
   }
 
-  if (footerElement) {
-    elements.push(footerElement);
+  if (footerElements.length > 0) {
+    elements.push(...footerElements);
   }
 
   const card: CardKitV2Card = {

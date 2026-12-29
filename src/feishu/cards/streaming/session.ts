@@ -90,6 +90,8 @@ type MutableToolBlock = {
   status: "running" | "done" | "error";
   title: string;
   detailMarkdown: string;
+  compactToolLabel?: string;
+  compactArg?: string;
   durationMs?: number;
 };
 
@@ -910,9 +912,7 @@ export class StreamingReplyCardSession {
         if (!this.thinkingStartMs.has(keyed.id)) {
           this.thinkingStartMs.set(keyed.id, Date.now());
         }
-        if (this.showActivity || createdImplicitSubagent) {
-          await this.enqueueStructuralCardUpdate();
-        }
+        await this.enqueueStructuralCardUpdate();
         return;
       }
       target.closeSiblings();
@@ -928,9 +928,7 @@ export class StreamingReplyCardSession {
         this.blocksByContentKey.set(key, block);
       }
       target.appendBlock(block);
-      if (this.showActivity || createdImplicitSubagent) {
-        await this.enqueueStructuralCardUpdate();
-      }
+      await this.enqueueStructuralCardUpdate();
       return;
     }
 
@@ -967,7 +965,7 @@ export class StreamingReplyCardSession {
           ? event.fullThinking
           : active.content + event.delta;
       if (!this.showActivity) {
-        if (createdImplicitSubagent) {
+        if (needsStructuralPush || createdImplicitSubagent) {
           await this.enqueueStructuralCardUpdate();
         }
         return;
@@ -1018,27 +1016,21 @@ export class StreamingReplyCardSession {
         }
       }
     }
-    if (this.showActivity || createdImplicitSubagent) {
-      await this.enqueueStructuralCardUpdate();
-    }
+    await this.enqueueStructuralCardUpdate();
   }
 
   private async handleToolStartEvent(
     event: Extract<StreamingTurnEvent, { type: "tool_start" }>,
   ): Promise<void> {
-    if (this.showActivity || isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
-      this.clearPendingElementTimer();
-    }
+    this.clearPendingElementTimer();
     const effectiveRoots = event.pathRoots ?? this.pathRoots;
 
     if (event.subagentId) {
-      const blocksBefore = this.blocks.length;
       const subagent = this.findOrCreateSubagentForChildEvent({
         subagentId: event.subagentId,
         subagentDescription: event.subagentDescription,
         parentToolCallId: event.parentToolCallId,
       });
-      const createdImplicitSubagent = this.blocks.length !== blocksBefore;
       this.closeOpenSubagentThinking(subagent);
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -1054,10 +1046,10 @@ export class StreamingReplyCardSession {
         status: "running",
         title: formatted.title,
         detailMarkdown: formatted.detailMarkdown,
+        compactToolLabel: formatted.compactToolLabel,
+        ...(formatted.compactArg ? { compactArg: formatted.compactArg } : {}),
       });
-      if (this.showActivity || createdImplicitSubagent) {
-        await this.enqueueStructuralCardUpdate();
-      }
+      await this.enqueueStructuralCardUpdate();
       return;
     }
 
@@ -1082,10 +1074,29 @@ export class StreamingReplyCardSession {
       status: "running",
       title: formatted.title,
       detailMarkdown: formatted.detailMarkdown,
+      compactToolLabel: formatted.compactToolLabel,
+      ...(formatted.compactArg ? { compactArg: formatted.compactArg } : {}),
     });
-    if (this.showActivity) {
-      await this.enqueueStructuralCardUpdate();
+    await this.enqueueStructuralCardUpdate();
+  }
+
+  private findLatestSubagentBlockById(
+    subagentId: string,
+    onlyRunning = false,
+  ): MutableSubagentBlock | undefined {
+    const clean = subagentId.trim();
+    if (!clean) {
+      return undefined;
     }
+    for (let i = this.blocks.length - 1; i >= 0; i -= 1) {
+      const b = this.blocks[i]!;
+      if (b.kind === "subagent" && b.subagentId === clean) {
+        if (!onlyRunning || b.status === "running") {
+          return b;
+        }
+      }
+    }
+    return undefined;
   }
 
   private async handleDownwardSubagentToolStart(
@@ -1108,55 +1119,87 @@ export class StreamingReplyCardSession {
     const normalizedPrompt = rawPrompt
       ? normalizeDisplayPaths(rawPrompt, effectiveRoots)
       : undefined;
-    const rawDesc =
-      readFirstNonEmptyString(args, ["description", "label"]) ??
-      (normalizedPrompt ? clipSingleLine(normalizedPrompt, 52) : undefined) ??
-      (event.toolName === "send_message" ? "Follow-up message" : "Subagent");
 
     const existingByCall = this.findSubagentBlock({ toolCallId: event.toolCallId });
     if (existingByCall) {
       if (extractedId && !existingByCall.subagentId) {
         existingByCall.subagentId = extractedId;
       }
-      if (rawDesc) {
-        existingByCall.description = rawDesc;
+      const explicitDesc = readFirstNonEmptyString(args, ["description", "label"]);
+      if (explicitDesc) {
+        existingByCall.description = explicitDesc;
       }
       if (normalizedPrompt && !existingByCall.prompt) {
         existingByCall.prompt = normalizedPrompt;
       }
-    } else {
-      const id = `sa_${this.nextSubagentSeq++}`;
-      this.subagentStartMs.set(id, Date.now());
-      this.blocks.push({
-        id,
-        kind: "subagent",
-        subagentId: extractedId,
-        toolCallId: event.toolCallId,
-        description: rawDesc,
-        ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
-        status: "running",
-        children: [],
-      });
+      await this.enqueueStructuralCardUpdate();
+      return;
     }
+
+    // Steering an already-running Subagent via `send_message`: reuse its active panel
+    // instead of creating a duplicate `running` panel for the same subagentId.
+    if (event.toolName === "send_message" && extractedId) {
+      const activeTarget = this.findLatestSubagentBlockById(extractedId, true);
+      if (activeTarget) {
+        activeTarget.toolCallId = event.toolCallId;
+        if (normalizedPrompt) {
+          activeTarget.prompt = activeTarget.prompt
+            ? `${activeTarget.prompt}\n\n↳ Follow-up:\n${normalizedPrompt}`
+            : normalizedPrompt;
+        }
+        await this.enqueueStructuralCardUpdate();
+        return;
+      }
+    }
+
+    const explicitDesc = readFirstNonEmptyString(args, ["description", "label"]);
+    let resolvedDesc: string;
+    if (explicitDesc) {
+      resolvedDesc = explicitDesc;
+    } else if (event.toolName === "send_message") {
+      const priorBlock = extractedId
+        ? this.findLatestSubagentBlockById(extractedId, false)
+        : undefined;
+      const basePriorDesc = priorBlock?.description
+        ?.replace(/^↳\s*/, "")
+        .trim();
+      resolvedDesc =
+        basePriorDesc && basePriorDesc !== extractedId && basePriorDesc !== "Follow-up"
+          ? `↳ ${basePriorDesc}`
+          : "↳ Follow-up";
+    } else {
+      resolvedDesc =
+        (normalizedPrompt ? clipSingleLine(normalizedPrompt, 52) : undefined) ??
+        "Subagent";
+    }
+
+    const id = `sa_${this.nextSubagentSeq++}`;
+    this.subagentStartMs.set(id, Date.now());
+    this.blocks.push({
+      id,
+      kind: "subagent",
+      subagentId: extractedId,
+      toolCallId: event.toolCallId,
+      description: resolvedDesc,
+      ...(normalizedPrompt ? { prompt: normalizedPrompt } : {}),
+      status: "running",
+      children: [],
+    });
     await this.enqueueStructuralCardUpdate();
   }
 
   private async handleToolEndEvent(
     event: Extract<StreamingTurnEvent, { type: "tool_end" }>,
   ): Promise<void> {
-    if (this.showActivity || isDownwardSubagentToolCall(event.toolName, event.subagentId)) {
-      this.clearPendingElementTimer();
-    }
+    this.clearPendingElementTimer();
     const effectiveRoots = event.pathRoots ?? this.pathRoots;
 
     if (event.subagentId) {
-      const blocksBefore = this.blocks.length;
       const subagent = this.findOrCreateSubagentForChildEvent({
         subagentId: event.subagentId,
         subagentDescription: event.subagentDescription,
         parentToolCallId: event.parentToolCallId,
       });
-      const createdImplicitSubagent = this.blocks.length !== blocksBefore;
       const status: "done" | "error" = event.isError ? "error" : "done";
       const formatted = formatToolBlock({
         toolName: event.toolName,
@@ -1178,6 +1221,8 @@ export class StreamingReplyCardSession {
         existing.status = status;
         existing.title = formatted.title;
         existing.detailMarkdown = formatted.detailMarkdown;
+        existing.compactToolLabel = formatted.compactToolLabel;
+        existing.compactArg = formatted.compactArg;
         existing.durationMs = event.durationMs;
       } else {
         this.closeOpenSubagentThinking(subagent);
@@ -1189,12 +1234,12 @@ export class StreamingReplyCardSession {
           status,
           title: formatted.title,
           detailMarkdown: formatted.detailMarkdown,
+          compactToolLabel: formatted.compactToolLabel,
+          ...(formatted.compactArg ? { compactArg: formatted.compactArg } : {}),
           durationMs: event.durationMs,
         });
       }
-      if (this.showActivity || createdImplicitSubagent) {
-        await this.enqueueStructuralCardUpdate();
-      }
+      await this.enqueueStructuralCardUpdate();
       return;
     }
 
@@ -1224,6 +1269,8 @@ export class StreamingReplyCardSession {
       existing.status = status;
       existing.title = formatted.title;
       existing.detailMarkdown = formatted.detailMarkdown;
+      existing.compactToolLabel = formatted.compactToolLabel;
+      existing.compactArg = formatted.compactArg;
       existing.durationMs = event.durationMs;
     } else {
       this.closeOpenStreamingBlocks();
@@ -1235,12 +1282,12 @@ export class StreamingReplyCardSession {
         status,
         title: formatted.title,
         detailMarkdown: formatted.detailMarkdown,
+        compactToolLabel: formatted.compactToolLabel,
+        ...(formatted.compactArg ? { compactArg: formatted.compactArg } : {}),
         durationMs: event.durationMs,
       });
     }
-    if (this.showActivity) {
-      await this.enqueueStructuralCardUpdate();
-    }
+    await this.enqueueStructuralCardUpdate();
   }
 
   private async handleDownwardSubagentToolEnd(

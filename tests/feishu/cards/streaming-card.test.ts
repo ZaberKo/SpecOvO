@@ -954,22 +954,29 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(JSON.stringify(initialCard)).toContain("Working…");
     expect(JSON.stringify(initialCard)).toContain("str_stop_btn");
 
-    const updatesBeforeHiddenActivity = (mock.updatedCards.get(started.cardId) ?? []).length;
     const streamsBeforeHiddenActivity = mock.streamedElements.length;
 
-    // Hidden Orchestrator Thinking & Tool calls must NOT trigger redundant card.update or cardElement.content calls!
+    // Orchestrator runs 5 root steps (Thinking + 4 tools): intermediate thinking_delta tokens emit 0 element pushes,
+    // while the borderless 4-line rolling ticker shows `… N earlier steps` + recent non-expandable 1-line steps + active spinner!
     await session.handleTurnEvent({
       type: "thinking_start",
       streamId: "s_hide_1",
       contentIndex: 0,
     });
-    await session.handleTurnEvent({
-      type: "thinking_delta",
-      streamId: "s_hide_1",
-      contentIndex: 0,
-      delta: "Internal reasoning hidden in viewer group",
-      fullThinking: "Internal reasoning hidden in viewer group",
-    });
+    for (let d = 0; d < 6; d += 1) {
+      await session.handleTurnEvent({
+        type: "thinking_delta",
+        streamId: "s_hide_1",
+        contentIndex: 0,
+        delta: ` chunk-${d}`,
+        fullThinking: `Internal reasoning hidden in viewer group chunk-${d}`,
+      });
+    }
+    expect(mock.streamedElements.length).toBe(streamsBeforeHiddenActivity);
+    const duringThinkingJson = JSON.stringify(mock.updatedCards.get(started.cardId)?.at(-1));
+    expect(duringThinkingJson).toContain("Thinking…");
+    expect(duringThinkingJson).not.toContain("Internal reasoning hidden");
+
     await session.handleTurnEvent({
       type: "thinking_end",
       streamId: "s_hide_1",
@@ -992,9 +999,69 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       isError: false,
       durationMs: 35,
     });
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_hide_2",
+      toolName: "read",
+      arguments: { path: "spec/OVERVIEW.md", offset: 1, limit: 40 },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_hide_2",
+      toolName: "read",
+      arguments: { path: "spec/OVERVIEW.md", offset: 1, limit: 40 },
+      outputText: "# Overview",
+      isError: false,
+      durationMs: 12,
+    });
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_hide_3",
+      toolName: "subagent_status",
+      arguments: {},
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_hide_3",
+      toolName: "subagent_status",
+      arguments: {},
+      outputText: "[]",
+      isError: false,
+      durationMs: 5,
+    });
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_hide_4",
+      toolName: "web_search",
+      arguments: { queries: '["feishu cardkit 2.0", "ephemeral card"]' },
+    });
+    const duringFifthStep = mock.updatedCards.get(started.cardId)?.at(-1)!;
+    assertValidCardV2Schema(duringFifthStep);
+    const duringFifthJson = JSON.stringify(duringFifthStep);
+    // Zero collapsible_panel elements for Thinking or Tool!
+    expect(
+      duringFifthStep.body.elements.filter((el) => el.tag === "collapsible_panel"),
+    ).toHaveLength(0);
+    // 5 total steps = 1 active on spinner (`web_search`) + 3 visible recent completed (`read`, `subagent_status (all)`, `bash` — wait: steps 2,3,4 = `bash`, `read`, `subagent_status (all)`) + `… 1 earlier step` (`Thought` scrolled off)!
+    expect(duringFifthJson).toContain("… 1 earlier step");
+    expect(duringFifthJson).toContain("✓ bash");
+    expect(duringFifthJson).toContain("`git status --short`");
+    expect(duringFifthJson).toContain("`spec/OVERVIEW.md:1-40`");
+    expect(duringFifthJson).toContain("subagent_status (all)");
+    expect(duringFifthJson).toContain("web_search");
+    expect(duringFifthJson).toContain("feishu cardkit 2.0");
+    // Tool outputs never appear in compact mode
+    expect(duringFifthJson).not.toContain("M src/app.ts");
 
-    expect((mock.updatedCards.get(started.cardId) ?? []).length).toBe(updatesBeforeHiddenActivity);
-    expect(mock.streamedElements.length).toBe(streamsBeforeHiddenActivity);
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_hide_4",
+      toolName: "web_search",
+      arguments: { queries: '["feishu cardkit 2.0", "ephemeral card"]' },
+      outputText: "Search results...",
+      isError: false,
+      durationMs: 310,
+    });
 
     // Orchestrator speaks, then spawns Subagent `k9m2xp`
     await session.handleTurnEvent({
@@ -1018,19 +1085,7 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       prompt: fullTaskPrompt,
     });
 
-    const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
-    assertValidCardV2Schema(liveDuringSubagent);
-    const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
-    // Zero Thinking or Tool panels
-    expect(liveDuringSubagentJson).not.toContain("git status --short");
-    expect(liveDuringSubagentJson).not.toContain("Internal reasoning hidden");
-    // Both the running Subagent's inner spinner (`sa_wi_0`) AND the steady bottom footer (`str_wait_ico`) are rendered!
-    expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
-    expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
-    expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
-
-    // Hidden child Thinking & Tool events inside running Subagent also produce ZERO extra card.update calls!
-    const updatesAfterSubagentStart = (mock.updatedCards.get(started.cardId) ?? []).length;
+    // Child Thinking + 4 child tools (including upward `send_message` to `"main"`) roll inside `k9m2xp`'s compact ticker!
     await session.handleTurnEvent({
       type: "thinking_start",
       subagentId: "k9m2xp",
@@ -1045,26 +1100,57 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       content: "Subagent internal thought",
       durationMs: 110,
     });
+    for (let idx = 1; idx <= 3; idx += 1) {
+      await session.handleTurnEvent({
+        type: "tool_start",
+        subagentId: "k9m2xp",
+        toolCallId: `sa_tc_${idx}`,
+        toolName: "read",
+        arguments: { path: `src/search-${idx}.ts` },
+      });
+      await session.handleTurnEvent({
+        type: "tool_end",
+        subagentId: "k9m2xp",
+        toolCallId: `sa_tc_${idx}`,
+        toolName: "read",
+        arguments: { path: `src/search-${idx}.ts` },
+        outputText: "export function search() {}",
+        isError: false,
+        durationMs: 18,
+      });
+    }
     await session.handleTurnEvent({
       type: "tool_start",
       subagentId: "k9m2xp",
-      toolCallId: "sa_tc_1",
-      toolName: "read",
-      arguments: { path: "src/search.ts" },
+      toolCallId: "sa_tc_up",
+      toolName: "send_message",
+      arguments: { id: "main", message: "正在核查焦点恢复与抽屉互斥" },
     });
+
+    const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
+    assertValidCardV2Schema(liveDuringSubagent);
+    const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
+    // Both the running Subagent's inner spinner (`sa_wi_0`) AND the root waiting footer (`str_wait_ico`) are rendered!
+    expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
+    expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
+    expect(liveDuringSubagentJson).toContain("Waiting for Subagent");
+    expect(liveDuringSubagentJson).toContain("`k9m2xp`");
+    expect(liveDuringSubagentJson).toContain("send_message → Orchestrator");
+    expect(liveDuringSubagentJson).toContain("… 1 earlier step");
+    expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
+
     await session.handleTurnEvent({
       type: "tool_end",
       subagentId: "k9m2xp",
-      toolCallId: "sa_tc_1",
-      toolName: "read",
-      arguments: { path: "src/search.ts" },
-      outputText: "export function search() {}",
+      toolCallId: "sa_tc_up",
+      toolName: "send_message",
+      arguments: { id: "main", message: "正在核查焦点恢复与抽屉互斥" },
+      outputText: "Message sent to main.",
       isError: false,
-      durationMs: 18,
+      durationMs: 8,
     });
-    expect((mock.updatedCards.get(started.cardId) ?? []).length).toBe(updatesAfterSubagentStart);
 
-    // Subagent finishes and Orchestrator completes final reply
+    // Subagent finishes and Orchestrator completes final reply -> ALL rolling tickers vanish cleanly!
     await session.handleTurnEvent({
       type: "subagent_end",
       subagentId: "k9m2xp",
@@ -1087,11 +1173,14 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const completedCard = await session.complete("Subagent 已核实完毕，可以进入验收。");
     assertValidCardV2Schema(completedCard);
     const completedJson = JSON.stringify(completedCard);
-    // All spinners, Stop button, and Thinking/Tool traces are gone; conversational text + collapsed Subagent dialogue remain!
+    // All spinners, Stop button, and rolling Thinking/Tool tickers are gone; conversational text + collapsed Subagent dialogue remain!
     expect(completedJson).not.toContain("img_v3_0238_spinner_cached");
     expect(completedJson).not.toContain("Working…");
+    expect(completedJson).not.toContain("Waiting for Subagent");
+    expect(completedJson).not.toContain("earlier step");
+    expect(completedJson).not.toContain("git status --short");
     expect(completedJson).not.toContain("str_stop_btn");
-    expect(completedJson).not.toContain("src/search.ts");
+    expect(completedJson).not.toContain("src/search-1.ts");
     expect(completedCard.body.elements).toHaveLength(3);
     expect(completedCard.body.elements[0]?.tag).toBe("markdown");
     const completedSa = completedCard.body.elements[1] as CardKitV2CollapsiblePanel;
@@ -1520,5 +1609,199 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     );
     expect(JSON.stringify(fiftyFiveToolsCard)).toContain("Earlier steps (");
     expect(JSON.stringify(fiftyFiveToolsCard)).toContain("mega_54");
+  });
+
+  it("renders custom Subagent/Mailbox/Web tools cleanly across verbose and compact modes (downward send_message steer vs wake, upward send_message -> Orchestrator, subagent_status (all), and web-access args)", async () => {
+    const mock = createMockStreamingClient();
+    const session = new StreamingReplyCardSession(mock.client, {
+      showActivity: true,
+    });
+    const started = await session.start({ replyToMessageId: "om_custom_tools" });
+
+    // 1. Spawn Subagent `a1b2c3`, then steer it via downward `send_message` while STILL running -> reuses single panel!
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_spawn_1",
+      toolName: "subagent_spawn",
+      arguments: {
+        description: "Audit search index",
+        task: "Inspect DOMParser indexer implementation.",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_spawn_1",
+      toolName: "subagent_spawn",
+      arguments: {
+        description: "Audit search index",
+        task: "Inspect DOMParser indexer implementation.",
+      },
+      outputText: JSON.stringify({ id: "a1b2c3", status: "running" }),
+      isError: false,
+      durationMs: 14,
+    });
+    await session.handleTurnEvent({
+      type: "subagent_start",
+      subagentId: "a1b2c3",
+      toolCallId: "tc_spawn_1",
+      description: "Audit search index",
+      prompt: "Inspect DOMParser indexer implementation.",
+    });
+
+    // Steer while running: must NOT create a duplicate second `Subagent a1b2c3` panel!
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_steer_1",
+      toolName: "send_message",
+      arguments: {
+        id: "a1b2c3",
+        message: "Also verify display:none handling.",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_steer_1",
+      toolName: "send_message",
+      arguments: {
+        id: "a1b2c3",
+        message: "Also verify display:none handling.",
+      },
+      outputText: "Message sent to a1b2c3.",
+      isError: false,
+      durationMs: 6,
+    });
+
+    // Upward `send_message` from Subagent to `"main"` renders `send_message → Orchestrator`
+    await session.handleTurnEvent({
+      type: "tool_start",
+      subagentId: "a1b2c3",
+      toolCallId: "sa_up_1",
+      toolName: "send_message",
+      arguments: { id: "main", message: "Confirmed DOMParser & display:none behavior." },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      subagentId: "a1b2c3",
+      toolCallId: "sa_up_1",
+      toolName: "send_message",
+      arguments: { id: "main", message: "Confirmed DOMParser & display:none behavior." },
+      outputText: "Message sent to main.",
+      isError: false,
+      durationMs: 5,
+    });
+
+    await session.handleTurnEvent({
+      type: "subagent_end",
+      subagentId: "a1b2c3",
+      status: "done",
+      summary: "Round 1 audit complete.",
+      durationMs: 1200,
+    });
+
+    // 2. `subagent_status({})` (no id) + `get_search_content` with urlIndex & query + `fetch_content` stringified urls
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_stat_all",
+      toolName: "subagent_status",
+      arguments: {},
+    });
+    const statRunningJson = JSON.stringify(mock.updatedCards.get(started.cardId)?.at(-1));
+    expect(statRunningJson).toContain("⋯ subagent_status (all)");
+    expect(statRunningJson).toContain("Inspecting direct subagents");
+
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_stat_all",
+      toolName: "subagent_status",
+      arguments: {},
+      outputText: JSON.stringify([{ id: "a1b2c3", status: "idle", description: "Audit search index" }]),
+      isError: false,
+      durationMs: 3,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_fetch_str",
+      toolName: "fetch_content",
+      arguments: { urls: '["https://open.feishu.cn/doc/cardkit"]' },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_fetch_str",
+      toolName: "fetch_content",
+      arguments: { urls: '["https://open.feishu.cn/doc/cardkit"]' },
+      outputText: "Fetched 1 page (responseId: resp_99)",
+      isError: false,
+      durationMs: 95,
+    });
+
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_get_srch",
+      toolName: "get_search_content",
+      arguments: { responseId: "resp_99", urlIndex: 0, query: "ephemeral delete" },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_get_srch",
+      toolName: "get_search_content",
+      arguments: { responseId: "resp_99", urlIndex: 0, query: "ephemeral delete" },
+      outputText: "Matched passage.",
+      isError: false,
+      durationMs: 11,
+    });
+
+    // 3. Waking completed `a1b2c3` via `send_message` creates Round 2 panel preserving `↳ Audit search index`!
+    await session.handleTurnEvent({
+      type: "tool_start",
+      toolCallId: "tc_wake_2",
+      toolName: "send_message",
+      arguments: {
+        id: "a1b2c3",
+        message: "Run one final regression check.",
+      },
+    });
+    await session.handleTurnEvent({
+      type: "tool_end",
+      toolCallId: "tc_wake_2",
+      toolName: "send_message",
+      arguments: {
+        id: "a1b2c3",
+        message: "Run one final regression check.",
+      },
+      outputText: "Message sent to a1b2c3.",
+      isError: false,
+      durationMs: 7,
+    });
+    await session.handleTurnEvent({
+      type: "subagent_end",
+      subagentId: "a1b2c3",
+      status: "done",
+      summary: "Round 2 regression check passed.",
+      durationMs: 600,
+    });
+
+    const finalCard = await session.complete("All custom tools verified.");
+    assertValidCardV2Schema(finalCard);
+    const saPanels = finalCard.body.elements.filter(
+      (el): el is CardKitV2CollapsiblePanel =>
+        el.tag === "collapsible_panel" && Boolean(el.element_id?.startsWith("sa_")),
+    );
+    // Strictly 2 Subagent panels (Round 1 steered in-place + Round 2 woken with `↳ Audit search index`), zero stuck `Running…`!
+    expect(saPanels).toHaveLength(2);
+    expect(saPanels[0]!.header.title.content).toContain("✓ Subagent a1b2c3 · Audit search index");
+    expect(JSON.stringify(saPanels[0]!)).toContain("↳ Follow-up:");
+    expect(JSON.stringify(saPanels[0]!)).toContain("Also verify display:none handling.");
+    expect(JSON.stringify(saPanels[0]!)).toContain("send_message → Orchestrator");
+    expect(JSON.stringify(saPanels[0]!)).not.toContain("send_message → main");
+    expect(saPanels[1]!.header.title.content).toContain(
+      "✓ Subagent a1b2c3 · ↳ Audit search index",
+    );
+
+    const finalJson = JSON.stringify(finalCard);
+    expect(finalJson).toContain("✓ subagent_status (all)");
+    expect(finalJson).toContain("```json\\n[\\n  {\\n    \\\"id\\\": \\\"a1b2c3\\\"");
+    expect(finalJson).toContain("https://open.feishu.cn/doc/cardkit");
+    expect(finalJson).toContain('resp_99 query=\\"ephemeral delete\\" url#0');
   });
 });

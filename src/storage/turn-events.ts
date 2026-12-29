@@ -24,6 +24,8 @@ export interface StreamingToolBlock {
   readonly status: 'running' | 'done' | 'error';
   readonly title: string;
   readonly detailMarkdown: string;
+  readonly compactToolLabel?: string;
+  readonly compactArg?: string;
   readonly durationMs?: number;
 }
 
@@ -425,6 +427,62 @@ function formatEditDiff(
   return chunks.join('\n...\n');
 }
 
+function extractStringListArg(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return [];
+    }
+    if (trimmed.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
+            .map((entry) => entry.trim());
+        }
+      } catch {
+        // Treat as literal string below
+      }
+    }
+    return [trimmed];
+  }
+  return [];
+}
+
+function summarizeGenericCompactArg(
+  args: Record<string, unknown>,
+  roots?: DisplayPathRoots,
+): string | undefined {
+  for (const [key, val] of Object.entries(args)) {
+    if (val === undefined || val === null) {
+      continue;
+    }
+    if (typeof val === 'string' && val.trim()) {
+      const normalized = clipSingleLine(normalizeDisplayPaths(val.trim(), roots), 60);
+      return key === 'path' || key === 'command' || key === 'url' || key === 'id'
+        ? normalized
+        : `${key}=${normalized}`;
+    }
+    if (typeof val === 'number' || typeof val === 'boolean') {
+      return `${key}=${String(val)}`;
+    }
+    if (Array.isArray(val) && val.length > 0) {
+      const first = val[0];
+      if (typeof first === 'string' && first.trim()) {
+        const head = clipSingleLine(normalizeDisplayPaths(first.trim(), roots), 48);
+        return val.length === 1 ? head : `${head} (+${val.length - 1})`;
+      }
+    }
+  }
+  return undefined;
+}
+
 export function formatToolBlock(params: {
   readonly toolName: string;
   readonly arguments: Record<string, unknown>;
@@ -432,7 +490,12 @@ export function formatToolBlock(params: {
   readonly outputText?: string;
   readonly durationMs?: number;
   readonly pathRoots?: DisplayPathRoots;
-}): { readonly title: string; readonly detailMarkdown: string } {
+}): {
+  readonly title: string;
+  readonly detailMarkdown: string;
+  readonly compactToolLabel: string;
+  readonly compactArg?: string;
+} {
   const { toolName, status, durationMs, pathRoots } = params;
   const args = params.arguments ?? {};
   const statusIcon = status === 'running' ? '⋯' : status === 'error' ? '✗' : '✓';
@@ -468,7 +531,12 @@ export function formatToolBlock(params: {
         parts.push('_(no output)_');
       }
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || ' ',
+      compactToolLabel: 'bash',
+      compactArg: clipSingleLine(cmdHeader, 70),
+    };
   }
 
   if (toolName === 'read') {
@@ -481,7 +549,8 @@ export function formatToolBlock(params: {
         : offset !== undefined
           ? `:${offset}+`
           : '';
-    const title = `${statusIcon} read  ${clipSingleLine(`${displayPath}${rangeTag}`, 74)}${durSuffix}`;
+    const pathWithRange = `${displayPath}${rangeTag}`;
+    const title = `${statusIcon} read  ${clipSingleLine(pathWithRange, 74)}${durSuffix}`;
 
     const parts: string[] = [
       rangeTag
@@ -496,7 +565,12 @@ export function formatToolBlock(params: {
         parts.push('_(empty file)_');
       }
     }
-    return { title, detailMarkdown: parts.join('\n\n') };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n'),
+      compactToolLabel: 'read',
+      compactArg: clipSingleLine(pathWithRange, 70),
+    };
   }
 
   if (toolName === 'edit') {
@@ -517,7 +591,12 @@ export function formatToolBlock(params: {
         }
       }
     }
-    return { title, detailMarkdown: parts.join('\n\n') || `\`${displayPath}\`` };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || `\`${displayPath}\``,
+      compactToolLabel: 'edit',
+      compactArg: clipSingleLine(displayPath, 70),
+    };
   }
 
   if (toolName === 'write') {
@@ -544,17 +623,26 @@ export function formatToolBlock(params: {
         }
       }
     }
-    return { title, detailMarkdown: parts.join('\n\n') || `\`${displayPath}\`` };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || `\`${displayPath}\``,
+      compactToolLabel: 'write',
+      compactArg: clipSingleLine(displayPath, 70),
+    };
   }
 
   if (toolName === 'send_message') {
-    const to =
+    const rawTo =
       typeof args.to === 'string' && args.to.trim()
         ? args.to.trim()
         : typeof args.id === 'string' && args.id.trim()
           ? args.id.trim()
-          : 'orchestrator';
-    const title = `${statusIcon} send_message → ${clipSingleLine(to, 48)}${durSuffix}`;
+          : '';
+    const displayTo =
+      !rawTo || rawTo.toLowerCase() === 'main' || rawTo.toLowerCase() === 'orchestrator'
+        ? 'Orchestrator'
+        : rawTo;
+    const title = `${statusIcon} send_message → ${clipSingleLine(displayTo, 48)}${durSuffix}`;
     const msgBody =
       typeof args.message === 'string'
         ? args.message
@@ -563,20 +651,24 @@ export function formatToolBlock(params: {
           : typeof args.content === 'string'
             ? args.content
             : '';
+    const normalizedMsg = msgBody.trim()
+      ? normalizeDisplayPaths(msgBody.trim(), pathRoots)
+      : '';
     const parts: string[] = [];
-    if (msgBody.trim()) {
-      parts.push(
-        buildCodeFence(
-          'text',
-          normalizeDisplayPaths(msgBody.trim(), pathRoots),
-          1800,
-        ),
-      );
+    if (normalizedMsg) {
+      parts.push(buildCodeFence('text', normalizedMsg, 1800));
     }
     if (status !== 'running' && normalizedOutput.trim()) {
       parts.push(buildCodeFence('text', normalizedOutput.trim(), 1200));
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || '_(Sending message…)_',
+      compactToolLabel: `send_message → ${clipSingleLine(displayTo, 32)}`,
+      ...(normalizedMsg
+        ? { compactArg: `"${clipSingleLine(normalizedMsg, 52)}"` }
+        : {}),
+    };
   }
 
   if (toolName === 'subagent_status') {
@@ -586,8 +678,8 @@ export function formatToolBlock(params: {
         : typeof args.subagentId === 'string' && args.subagentId.trim()
           ? args.subagentId.trim()
           : '';
-    const targetSuffix = target ? ` ${clipSingleLine(target, 48)}` : '';
-    const title = `${statusIcon} subagent_status${targetSuffix}${durSuffix}`;
+    const targetLabel = target ? clipSingleLine(target, 48) : '(all)';
+    const title = `${statusIcon} subagent_status ${targetLabel}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
       parts.push(
@@ -599,32 +691,52 @@ export function formatToolBlock(params: {
       );
     }
     if (status !== 'running' && normalizedOutput.trim()) {
-      parts.push(buildCodeFence('text', normalizedOutput.trim(), 1800));
+      const trimmedOut = normalizedOutput.trim();
+      let formattedJson: string | undefined;
+      if (trimmedOut.startsWith('[') || trimmedOut.startsWith('{')) {
+        try {
+          formattedJson = JSON.stringify(JSON.parse(trimmedOut), null, 2);
+        } catch {
+          formattedJson = undefined;
+        }
+      }
+      parts.push(
+        formattedJson
+          ? buildCodeFence('json', formattedJson, 1800)
+          : buildCodeFence('text', trimmedOut, 1800),
+      );
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || '_(Inspecting direct subagents…)_',
+      compactToolLabel: target ? 'subagent_status' : 'subagent_status (all)',
+      ...(target ? { compactArg: clipSingleLine(target, 48) } : {}),
+    };
   }
 
   if (toolName === 'web_search') {
-    const queryList = Array.isArray(args.queries)
-      ? args.queries
-          .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-          .map((entry) => entry.trim())
-      : typeof args.query === 'string' && args.query.trim().length > 0
-        ? [args.query.trim()]
-        : [];
+    const queriesFromList = extractStringListArg(args.queries);
+    const queryList =
+      queriesFromList.length > 0
+        ? queriesFromList
+        : typeof args.query === 'string' && args.query.trim().length > 0
+          ? [args.query.trim()]
+          : [];
     const querySummary =
       queryList.length === 0
         ? '(web)'
         : queryList.length <= 2
           ? queryList.join(' · ')
           : `${queryList[0]} (+${queryList.length - 1})`;
+    const providerList = extractStringListArg(args.provider);
     const providerTag =
-      typeof args.provider === 'string' && args.provider.trim() && args.provider.trim() !== 'auto'
-        ? ` [${args.provider.trim()}]`
-        : Array.isArray(args.provider) && args.provider.length > 0
-          ? ` [${args.provider.map(String).join(', ')}]`
+      providerList.length === 1 && providerList[0] !== 'auto'
+        ? ` [${providerList[0]}]`
+        : providerList.length > 1
+          ? ` [${providerList.join(', ')}]`
           : '';
-    const title = `${statusIcon} web_search  ${clipSingleLine(`${querySummary}${providerTag}`, 70)}${durSuffix}`;
+    const summaryWithProvider = `${querySummary}${providerTag}`;
+    const title = `${statusIcon} web_search  ${clipSingleLine(summaryWithProvider, 70)}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
       parts.push(
@@ -638,17 +750,28 @@ export function formatToolBlock(params: {
     if (status !== 'running' && normalizedOutput.trim()) {
       parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    const compactQuotes =
+      queryList.length === 0
+        ? undefined
+        : queryList.length <= 2
+          ? `${queryList.map((q) => `"${q}"`).join(' · ')}${providerTag}`
+          : `"${queryList[0]}" (+${queryList.length - 1})${providerTag}`;
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || ' ',
+      compactToolLabel: 'web_search',
+      ...(compactQuotes ? { compactArg: clipSingleLine(compactQuotes, 68) } : {}),
+    };
   }
 
   if (toolName === 'fetch_content') {
-    const urlList = Array.isArray(args.urls)
-      ? args.urls
-          .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length > 0)
-          .map((entry) => entry.trim())
-      : typeof args.url === 'string' && args.url.trim().length > 0
-        ? [args.url.trim()]
-        : [];
+    const urlsFromList = extractStringListArg(args.urls);
+    const urlList =
+      urlsFromList.length > 0
+        ? urlsFromList
+        : typeof args.url === 'string' && args.url.trim().length > 0
+          ? [args.url.trim()]
+          : [];
     const urlSummary =
       urlList.length === 0
         ? '(url)'
@@ -659,7 +782,8 @@ export function formatToolBlock(params: {
       typeof args.mode === 'string' && args.mode.trim() && args.mode.trim() !== 'readable'
         ? ` (${args.mode.trim()})`
         : '';
-    const title = `${statusIcon} fetch_content  ${clipSingleLine(`${urlSummary}${modeTag}`, 67)}${durSuffix}`;
+    const fullUrlSummary = `${urlSummary}${modeTag}`;
+    const title = `${statusIcon} fetch_content  ${clipSingleLine(fullUrlSummary, 67)}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
       parts.push(
@@ -673,7 +797,12 @@ export function formatToolBlock(params: {
     if (status !== 'running' && normalizedOutput.trim()) {
       parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || ' ',
+      compactToolLabel: 'fetch_content',
+      ...(urlList.length > 0 ? { compactArg: clipSingleLine(fullUrlSummary, 68) } : {}),
+    };
   }
 
   if (toolName === 'get_search_content') {
@@ -681,15 +810,29 @@ export function formatToolBlock(params: {
       typeof args.responseId === 'string' && args.responseId.trim()
         ? args.responseId.trim()
         : '(stored)';
-    const findTag =
-      typeof args.findText === 'string' && args.findText.trim()
-        ? ` find="${args.findText.trim()}"`
-        : Array.isArray(args.findText) && args.findText.length > 0
-          ? ` find=[${args.findText.length}]`
-          : typeof args.offset === 'number'
-            ? ` @${args.offset}`
-            : '';
-    const title = `${statusIcon} get_search_content  ${clipSingleLine(`${responseId}${findTag}`, 62)}${durSuffix}`;
+    const findList = extractStringListArg(args.findText);
+    const selectorParts: string[] = [];
+    if (findList.length === 1) {
+      selectorParts.push(`find="${findList[0]}"`);
+    } else if (findList.length > 1) {
+      selectorParts.push(`find=[${findList.length}]`);
+    }
+    if (typeof args.query === 'string' && args.query.trim()) {
+      selectorParts.push(`query="${args.query.trim()}"`);
+    } else if (typeof args.queryIndex === 'number') {
+      selectorParts.push(`q#${args.queryIndex}`);
+    }
+    if (typeof args.url === 'string' && args.url.trim()) {
+      selectorParts.push(clipSingleLine(args.url.trim(), 28));
+    } else if (typeof args.urlIndex === 'number') {
+      selectorParts.push(`url#${args.urlIndex}`);
+    }
+    if (typeof args.offset === 'number') {
+      selectorParts.push(`@${args.offset}`);
+    }
+    const selectorTag = selectorParts.length > 0 ? ` ${selectorParts.join(' ')}` : '';
+    const summaryText = `${responseId}${selectorTag}`;
+    const title = `${statusIcon} get_search_content  ${clipSingleLine(summaryText, 62)}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
       parts.push(
@@ -703,12 +846,20 @@ export function formatToolBlock(params: {
     if (status !== 'running' && normalizedOutput.trim()) {
       parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || ' ',
+      compactToolLabel: 'get_search_content',
+      compactArg: clipSingleLine(summaryText, 68),
+    };
   }
 
   if (toolName === 'source_check') {
-    const claim =
-      typeof args.claim === 'string' && args.claim.trim() ? args.claim.trim() : '(claim)';
+    const rawClaim =
+      typeof args.claim === 'string' && args.claim.trim()
+        ? normalizeDisplayPaths(args.claim.trim(), pathRoots)
+        : '';
+    const claim = rawClaim || '(claim)';
     const title = `${statusIcon} source_check  ${clipSingleLine(claim, 68)}${durSuffix}`;
     const parts: string[] = [];
     if (Object.keys(args).length > 0) {
@@ -723,10 +874,19 @@ export function formatToolBlock(params: {
     if (status !== 'running' && normalizedOutput.trim()) {
       parts.push(buildCodeFence('text', normalizedOutput.trim(), MAX_TOOL_DETAIL_CHARS));
     }
-    return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+    return {
+      title,
+      detailMarkdown: parts.join('\n\n') || ' ',
+      compactToolLabel: 'source_check',
+      ...(rawClaim ? { compactArg: `"${clipSingleLine(rawClaim, 64)}"` } : {}),
+    };
   }
 
-  const title = `${statusIcon} ${clipSingleLine(toolName, 76)}${durSuffix}`;
+  const cleanToolName = clipSingleLine(toolName, 48);
+  const genericArg = summarizeGenericCompactArg(args, pathRoots);
+  const title = genericArg
+    ? `${statusIcon} ${cleanToolName}  ${clipSingleLine(genericArg, 56)}${durSuffix}`
+    : `${statusIcon} ${clipSingleLine(toolName, 76)}${durSuffix}`;
   const parts: string[] = [];
   if (Object.keys(args).length > 0) {
     const argsJson = normalizeDisplayPaths(JSON.stringify(args, null, 2), pathRoots);
@@ -735,5 +895,10 @@ export function formatToolBlock(params: {
   if (status !== 'running' && normalizedOutput.trim()) {
     parts.push(buildCodeFence('text', normalizedOutput.trim(), 2400));
   }
-  return { title, detailMarkdown: parts.join('\n\n') || ' ' };
+  return {
+    title,
+    detailMarkdown: parts.join('\n\n') || ' ',
+    compactToolLabel: cleanToolName,
+    ...(genericArg ? { compactArg: genericArg } : {}),
+  };
 }
