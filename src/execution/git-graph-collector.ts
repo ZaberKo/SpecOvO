@@ -443,14 +443,16 @@ async function probeReadOnlyMergeConflicts(
 }
 
 function normalizeNumstatPath(raw: string): string {
-  // Expand Git rename syntax like `dir/{old.ts => new.ts}` or `old.ts => new.ts`.
+  // Expand Git rename syntax like `dir/{old.ts => new.ts}`, `{sub => }/foo.ts`, or `old.ts => new.ts`.
   const braceMatch = /^(.*)\{[^}]*=>\s*([^}]*)\}(.*)$/.exec(raw);
   if (braceMatch) {
-    return `${braceMatch[1]}${braceMatch[2]}${braceMatch[3]}`.replace(/\/+/g, '/');
+    return `${braceMatch[1]}${braceMatch[2]}${braceMatch[3]}`
+      .replace(/\/+/g, '/')
+      .replace(/^\/+/, '');
   }
   const arrowIdx = raw.indexOf(' => ');
   if (arrowIdx >= 0) {
-    return raw.slice(arrowIdx + 4).trim();
+    return raw.slice(arrowIdx + 4).trim().replace(/^\/+/, '');
   }
   return raw;
 }
@@ -473,7 +475,7 @@ async function collectTopologicalCommits(
   const tips = ['--all', ...extraTips];
   const limit = maxCommits + 1;
 
-  const baseNameStatusArgs = [
+  const baseCombinedLogArgs = [
     '-c',
     'core.quotePath=false',
     'log',
@@ -482,73 +484,24 @@ async function collectTopologicalCommits(
     '-n',
     String(limit),
     '--format=%x1e%H%x1f%h%x1f%P%x1f%s%x1f%an%x1f%aI%x1e',
-    '--name-status',
+    '--raw',
+    '--numstat',
     '-M',
     '-C',
   ];
 
   let logRes = await runGit(
     repoPath,
-    [...baseNameStatusArgs, '--diff-merges=first-parent', ...tips],
+    [...baseCombinedLogArgs, '--diff-merges=first-parent', ...tips],
     { allowFailure: true },
   );
-  let supportsDiffMerges = true;
   if (logRes.exitCode !== 0) {
-    supportsDiffMerges = false;
-    logRes = await runGit(repoPath, [...baseNameStatusArgs, ...tips], {
+    logRes = await runGit(repoPath, [...baseCombinedLogArgs, ...tips], {
       allowFailure: true,
     });
   }
   if (logRes.exitCode !== 0 || !logRes.stdout.trim()) {
     return { commits: [], truncatedHistory: false };
-  }
-
-  // Also gather additions/deletions per file via `--numstat`.
-  const numstatArgs = [
-    '-c',
-    'core.quotePath=false',
-    'log',
-    '--topo-order',
-    '--date-order',
-    '-n',
-    String(limit),
-    '--format=%x1e%H%x1e',
-    '--numstat',
-    ...(supportsDiffMerges ? ['--diff-merges=first-parent'] : []),
-    ...tips,
-  ];
-  const numstatRes = await runGit(repoPath, numstatArgs, { allowFailure: true });
-  const numstatBySha = new Map<string, Map<string, { additions?: number; deletions?: number }>>();
-  if (numstatRes.exitCode === 0 && numstatRes.stdout) {
-    const chunks = numstatRes.stdout.split('\x1e');
-    for (let i = 1; i < chunks.length; i += 2) {
-      const sha = (chunks[i] ?? '').trim();
-      const body = chunks[i + 1] ?? '';
-      if (!sha) continue;
-      const statsMap = new Map<string, { additions?: number; deletions?: number }>();
-      for (const line of body.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const tabParts = trimmed.split('\t');
-        if (tabParts.length < 3) continue;
-        const rawPath = normalizeNumstatPath(tabParts.slice(2).join('\t'));
-        const cleanPath = sanitizer.sanitizeRelativePath(rawPath);
-        if (!cleanPath) continue;
-        const additions =
-          tabParts[0] === '-' ? undefined : Number.parseInt(tabParts[0] ?? '', 10);
-        const deletions =
-          tabParts[1] === '-' ? undefined : Number.parseInt(tabParts[1] ?? '', 10);
-        statsMap.set(cleanPath, {
-          ...(additions !== undefined && Number.isFinite(additions) && additions >= 0
-            ? { additions }
-            : {}),
-          ...(deletions !== undefined && Number.isFinite(deletions) && deletions >= 0
-            ? { deletions }
-            : {}),
-        });
-      }
-      numstatBySha.set(sha, statsMap);
-    }
   }
 
   const commits: GitGraphCommitNode[] = [];
@@ -574,28 +527,66 @@ async function collectTopologicalCommits(
     const authorName = sanitizer.sanitizeText((fields[4] ?? '').trim());
     const timestamp = (fields[5] ?? '').trim() || new Date(0).toISOString();
 
-    const filesMap = new Map<string, GitGraphFileChange>();
-    const statsForCommit = numstatBySha.get(sha);
+    const statusByPath = new Map<string, GitGraphFileChangeStatus>();
+    const statsForCommit = new Map<string, { additions?: number; deletions?: number }>();
+
     for (const line of body.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed) continue;
-      const parts = trimmed.split('\t');
-      if (parts.length < 2) continue;
-      const statusToken = parts[0] ?? 'M';
-      const status = mapDiffStatusChar(statusToken);
-      const rawPath =
-        (status === 'R' || status === 'C') && parts.length >= 3
-          ? parts[2]!
-          : parts[1]!;
-      const cleanPath = sanitizer.sanitizeRelativePath(rawPath);
-      if (!cleanPath) continue;
-      const stats = statsForCommit?.get(cleanPath);
+      if (trimmed.startsWith(':')) {
+        const tabParts = trimmed.split('\t');
+        if (tabParts.length < 2) continue;
+        const metaTokens = (tabParts[0] ?? '').trim().split(/\s+/);
+        const statusToken = metaTokens.at(-1) ?? 'M';
+        const status = mapDiffStatusChar(statusToken);
+        const rawPath =
+          (status === 'R' || status === 'C') && tabParts.length >= 3
+            ? tabParts[2]!
+            : tabParts[1]!;
+        const cleanPath = sanitizer.sanitizeRelativePath(rawPath);
+        if (cleanPath) {
+          statusByPath.set(cleanPath, status);
+        }
+      } else {
+        const tabParts = trimmed.split('\t');
+        if (tabParts.length < 3) continue;
+        const rawPath = normalizeNumstatPath(tabParts.slice(2).join('\t'));
+        const cleanPath = sanitizer.sanitizeRelativePath(rawPath);
+        if (!cleanPath) continue;
+        const additions =
+          tabParts[0] === '-' ? undefined : Number.parseInt(tabParts[0] ?? '', 10);
+        const deletions =
+          tabParts[1] === '-' ? undefined : Number.parseInt(tabParts[1] ?? '', 10);
+        statsForCommit.set(cleanPath, {
+          ...(additions !== undefined && Number.isFinite(additions) && additions >= 0
+            ? { additions }
+            : {}),
+          ...(deletions !== undefined && Number.isFinite(deletions) && deletions >= 0
+            ? { deletions }
+            : {}),
+        });
+      }
+    }
+
+    const filesMap = new Map<string, GitGraphFileChange>();
+    for (const [cleanPath, status] of statusByPath.entries()) {
+      const stats = statsForCommit.get(cleanPath);
       filesMap.set(cleanPath, {
         path: cleanPath,
         status,
         ...(stats?.additions !== undefined ? { additions: stats.additions } : {}),
         ...(stats?.deletions !== undefined ? { deletions: stats.deletions } : {}),
       });
+    }
+    for (const [cleanPath, stats] of statsForCommit.entries()) {
+      if (!filesMap.has(cleanPath)) {
+        filesMap.set(cleanPath, {
+          path: cleanPath,
+          status: 'M',
+          ...(stats.additions !== undefined ? { additions: stats.additions } : {}),
+          ...(stats.deletions !== undefined ? { deletions: stats.deletions } : {}),
+        });
+      }
     }
 
     const files = Array.from(filesMap.values()).slice(0, MAX_FILES_PER_COMMIT);
@@ -1218,7 +1209,32 @@ export async function collectProjectGitGraphSnapshot(
       if (verifiedRevertSha) extraLogTips.add(verifiedRevertSha);
 
       if (verifiedCommitSha) {
-        if (verifiedBaseSha && verifiedBaseSha !== verifiedCommitSha) {
+        const secondParentRes = await runGit(
+          repoPath,
+          ['rev-parse', '--verify', '--quiet', `${verifiedCommitSha}^2`],
+          { allowFailure: true },
+        );
+        if (secondParentRes.exitCode === 0) {
+          // Multi-parent `--no-ff` merge commit: `M^1..M` captures strictly `M` and its
+          // second-parent feature branch commits, never sweeping parallel workflows landed on `M^1`.
+          const mergeSpanRes = await runGit(
+            repoPath,
+            [
+              'rev-list',
+              '--topo-order',
+              '-n',
+              String(MAX_SPAN_COMMITS),
+              `${verifiedCommitSha}^1..${verifiedCommitSha}`,
+            ],
+            { allowFailure: true },
+          );
+          if (mergeSpanRes.exitCode === 0) {
+            spanCommitShas = mergeSpanRes.stdout
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+          }
+        } else if (verifiedBaseSha && verifiedBaseSha !== verifiedCommitSha) {
           const isAnc = await runGit(
             repoPath,
             ['merge-base', '--is-ancestor', verifiedBaseSha, verifiedCommitSha],

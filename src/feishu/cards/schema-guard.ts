@@ -55,6 +55,30 @@ export function escapeCardMarkdownText(raw: string): string {
 }
 
 /**
+ * Finds the matching closing `tickCount`-backtick delimiter per CommonMark inline code rules
+ * (ignoring runs of different backtick lengths). Returns `-1` when unclosed.
+ */
+export function findMatchingBacktickClose(
+  raw: string,
+  openIndex: number,
+  tickCount: number,
+): number {
+  const delimiter = "`".repeat(tickCount);
+  let searchFrom = openIndex + tickCount;
+  while (searchFrom < raw.length) {
+    const idx = raw.indexOf(delimiter, searchFrom);
+    if (idx === -1) {
+      return -1;
+    }
+    if (raw[idx - 1] !== "`" && raw[idx + tickCount] !== "`") {
+      return idx;
+    }
+    searchFrom = idx + 1;
+  }
+  return -1;
+}
+
+/**
  * Escapes `<`, `>`, and `&` in prose outside inline backtick spans (`` `...` ``) and
  * fenced code blocks (` ```...``` `) so CardKit 2.0 never renders literal `&lt;` inside
  * code spans while untrusted prose still cannot inject `<at>`, `<font>`, or `<script>` tags.
@@ -68,14 +92,13 @@ export function escapeCardMarkdownOutsideCode(raw: string): string {
       while (i + ticks < raw.length && raw[i + ticks] === "`") {
         ticks += 1;
       }
-      const delimiter = "`".repeat(ticks);
-      const closeIdx = raw.indexOf(delimiter, i + ticks);
+      const closeIdx = findMatchingBacktickClose(raw, i, ticks);
       if (closeIdx !== -1) {
         out += raw.slice(i, closeIdx + ticks);
         i = closeIdx + ticks;
         continue;
       }
-      out += delimiter;
+      out += "`".repeat(ticks);
       i += ticks;
       continue;
     }
@@ -483,7 +506,8 @@ export interface FeishuCardErrorInfo {
 }
 
 const CARDKIT_SEQUENCE_COLLISION_EPOCH_MS = 1_770_000_000_000;
-const CARDKIT_MAX_INT32_SEQUENCE = 2_147_483_647;
+export const CARDKIT_MAX_INT32_SEQUENCE = 2_147_483_647;
+export const MAX_SAFE_CARDKIT_JSON_BYTES = 27_500;
 
 /**
  * Normalizes either a returned Feishu OpenAPI response (`{ code, msg }`) or a

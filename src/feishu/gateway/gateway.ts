@@ -68,6 +68,8 @@ export interface GlobalFeishuGatewayOptions {
   onError?: (projectId: string, error: unknown) => void;
   env?: NodeJS.ProcessEnv;
   syncRolesOnStart?: boolean;
+  watchdogIntervalMs?: number;
+  onReconnected?: () => void | Promise<void>;
   preInitBlockMessage?: string;
   unboundNonAdminReplyMessage?: string;
   createSdkClient?: (params: {
@@ -165,6 +167,8 @@ export class GlobalFeishuGateway {
   private readonly onError?: (projectId: string, error: unknown) => void;
   private readonly explicitEnv?: NodeJS.ProcessEnv;
   private readonly syncRolesOnStart: boolean;
+  private readonly watchdogIntervalMs: number;
+  private readonly onReconnected?: () => void | Promise<void>;
   private readonly createSdkClientFactory: NonNullable<
     GlobalFeishuGatewayOptions["createSdkClient"]
   >;
@@ -177,6 +181,12 @@ export class GlobalFeishuGateway {
 
   private globalConnection?: GlobalGatewayConnection;
   private globalConnectPromise?: Promise<GlobalGatewayConnection>;
+  private watchdogTimer?: ReturnType<typeof setInterval>;
+  private reconnecting = false;
+  private reconnectBackoffMs = 1_000;
+  private nextReconnectAllowedAtMs = 0;
+  private lastWsTerminalError?: string;
+  private stopped = false;
   private readonly activeProjectIds = new Set<string>();
 
   constructor(options: GlobalFeishuGatewayOptions) {
@@ -186,6 +196,11 @@ export class GlobalFeishuGateway {
     this.onError = options.onError;
     this.explicitEnv = options.env;
     this.syncRolesOnStart = options.syncRolesOnStart ?? true;
+    this.watchdogIntervalMs =
+      options.watchdogIntervalMs !== undefined
+        ? Math.max(0, Math.floor(options.watchdogIntervalMs))
+        : 15_000;
+    this.onReconnected = options.onReconnected;
 
     this.createSdkClientFactory =
       options.createSdkClient ??
@@ -263,7 +278,9 @@ export class GlobalFeishuGateway {
       }
     }
 
+    this.stopped = false;
     const conn = await this.ensureGlobalConnectionStarted();
+    this.ensureWatchdogStarted();
 
     for (const project of projects) {
       this.activeProjectIds.add(project.name);
@@ -304,7 +321,9 @@ export class GlobalFeishuGateway {
       }
     }
 
+    this.stopped = false;
     const conn = await this.ensureGlobalConnectionStarted();
+    this.ensureWatchdogStarted();
     this.activeProjectIds.add(project.name);
 
     if (this.syncRolesOnStart) {
@@ -336,6 +355,13 @@ export class GlobalFeishuGateway {
    * Close the single global `WSClient` long connection cleanly (e.g. on `SIGINT` / `SIGTERM`).
    */
   stopAll(): void {
+    this.stopped = true;
+    if (this.watchdogTimer !== undefined) {
+      clearInterval(this.watchdogTimer);
+      this.watchdogTimer = undefined;
+    }
+    this.reconnecting = false;
+    this.lastWsTerminalError = undefined;
     this.activeProjectIds.clear();
     this.globalConnectPromise = undefined;
     const existing = this.globalConnection;
@@ -347,6 +373,123 @@ export class GlobalFeishuGateway {
       existing.wsClient.close({ force: true });
     } catch (error) {
       this.reportError("global", error);
+    }
+  }
+
+  public getGatewayHealth(): {
+    readonly state: "connected" | "failed" | "stopped";
+    readonly error?: string;
+  } {
+    if (this.stopped) {
+      return { state: "stopped" };
+    }
+    const conn = this.globalConnection;
+    if (!conn) {
+      if (this.lastWsTerminalError) {
+        return { state: "failed", error: this.lastWsTerminalError };
+      }
+      return { state: "stopped" };
+    }
+    const status = this.inspectWsClientTerminalFailure(conn.wsClient);
+    if (status.failed) {
+      return {
+        state: "failed",
+        ...(status.error || this.lastWsTerminalError
+          ? { error: status.error ?? this.lastWsTerminalError }
+          : {}),
+      };
+    }
+    return { state: "connected" };
+  }
+
+  private inspectWsClientTerminalFailure(wsClient: FeishuWsClientLike): {
+    readonly failed: boolean;
+    readonly error?: string;
+  } {
+    const raw = wsClient as unknown as {
+      getConnectionStatus?: () => { state?: string; lastError?: unknown };
+      terminalError?: boolean;
+    };
+    if (typeof raw.getConnectionStatus === "function") {
+      try {
+        const status = raw.getConnectionStatus();
+        if (status?.state === "failed") {
+          const errStr =
+            status.lastError instanceof Error
+              ? status.lastError.message
+              : status.lastError !== undefined
+                ? String(status.lastError)
+                : "Feishu WSClient entered terminal failed state";
+          return { failed: true, error: errStr };
+        }
+      } catch {
+        // Ignore status inspection errors on mock clients.
+      }
+    }
+    if (raw.terminalError === true) {
+      return { failed: true, error: "Feishu WSClient stopped reconnecting (terminalError=true)" };
+    }
+    return { failed: false };
+  }
+
+  private ensureWatchdogStarted(): void {
+    if (this.watchdogTimer !== undefined || this.watchdogIntervalMs <= 0 || this.stopped) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void this.checkWsWatchdogAndHeal().catch((err) => {
+        this.reportError("global", err);
+      });
+    }, this.watchdogIntervalMs);
+    timer.unref?.();
+    this.watchdogTimer = timer;
+  }
+
+  public async checkWsWatchdogAndHeal(): Promise<boolean> {
+    if (this.stopped || this.reconnecting) {
+      return false;
+    }
+    const conn = this.globalConnection;
+    if (conn) {
+      const check = this.inspectWsClientTerminalFailure(conn.wsClient);
+      if (!check.failed) {
+        this.lastWsTerminalError = undefined;
+        this.reconnectBackoffMs = 1_000;
+        return false;
+      }
+      this.lastWsTerminalError = check.error ?? "Feishu WSClient disconnected";
+      this.reportError("global", new Error(this.lastWsTerminalError));
+      this.globalConnection = undefined;
+      try {
+        conn.wsClient.close({ force: true });
+      } catch {
+        // Best-effort close on dead WSClient before recreating.
+      }
+    } else if (!this.lastWsTerminalError) {
+      return false;
+    }
+
+    const now = Date.now();
+    if (now < this.nextReconnectAllowedAtMs) {
+      return false;
+    }
+
+    this.reconnecting = true;
+    try {
+      await this.ensureGlobalConnectionStarted();
+      this.lastWsTerminalError = undefined;
+      this.reconnectBackoffMs = 1_000;
+      this.nextReconnectAllowedAtMs = 0;
+      await this.onReconnected?.();
+      return true;
+    } catch (err) {
+      this.lastWsTerminalError = err instanceof Error ? err.message : String(err);
+      this.nextReconnectAllowedAtMs = Date.now() + this.reconnectBackoffMs;
+      this.reconnectBackoffMs = Math.min(30_000, this.reconnectBackoffMs * 2);
+      this.reportError("global", err);
+      return false;
+    } finally {
+      this.reconnecting = false;
     }
   }
 

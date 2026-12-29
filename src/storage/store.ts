@@ -1122,4 +1122,90 @@ export class SpecovoStore {
   public clearActiveStreams(): void {
     clearActiveStreamsAtPath(this.paths.activeStreamsPath);
   }
+
+  public readProjectCloudDocsMirrorSnapshot(
+    projectId: string,
+  ):
+    | {
+        readonly rootFolderToken: string;
+        readonly specsFolderToken?: string;
+        readonly changesFolderToken?: string;
+        readonly archiveFolderToken?: string;
+        readonly domainFolders: Record<string, string>;
+        readonly changeFolders: Record<string, string>;
+        readonly archivedChangeFolders: Record<string, string>;
+        readonly documents: Record<string, string>;
+      }
+    | undefined {
+    const filePath = this.paths.cloudDocsMirrorStatePath(projectId);
+    if (!fs.existsSync(filePath)) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return undefined;
+      }
+      const rec = parsed as Record<string, unknown>;
+      const toStrMap = (v: unknown): Record<string, string> => {
+        if (!v || typeof v !== 'object' || Array.isArray(v)) {
+          return {};
+        }
+        const out: Record<string, string> = {};
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          if (typeof val === 'string' && val.trim()) {
+            out[k] = val.trim();
+          }
+        }
+        return out;
+      };
+      return {
+        rootFolderToken:
+          typeof rec.rootFolderToken === 'string' ? rec.rootFolderToken.trim() : '',
+        ...(typeof rec.specsFolderToken === 'string' && rec.specsFolderToken.trim()
+          ? { specsFolderToken: rec.specsFolderToken.trim() }
+          : {}),
+        ...(typeof rec.changesFolderToken === 'string' && rec.changesFolderToken.trim()
+          ? { changesFolderToken: rec.changesFolderToken.trim() }
+          : {}),
+        ...(typeof rec.archiveFolderToken === 'string' && rec.archiveFolderToken.trim()
+          ? { archiveFolderToken: rec.archiveFolderToken.trim() }
+          : {}),
+        domainFolders: toStrMap(rec.domainFolders),
+        changeFolders: toStrMap(rec.changeFolders),
+        archivedChangeFolders: toStrMap(rec.archivedChangeFolders),
+        documents: toStrMap(rec.documents),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  public writeProjectCloudDocsMirrorSnapshot(
+    projectId: string,
+    snapshot: {
+      readonly rootFolderToken: string;
+      readonly specsFolderToken?: string;
+      readonly changesFolderToken?: string;
+      readonly archiveFolderToken?: string;
+      readonly domainFolders: Record<string, string>;
+      readonly changeFolders: Record<string, string>;
+      readonly archivedChangeFolders: Record<string, string>;
+      readonly documents: Record<string, string>;
+    },
+  ): void {
+    const filePath = this.paths.cloudDocsMirrorStatePath(projectId);
+    assertPathWithinBoundary(this.homeDir, filePath);
+    fs.mkdirSync(this.paths.stateDir(projectId), { recursive: true });
+    atomicWriteFileSync(filePath, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600 });
+    if (snapshot.rootFolderToken.trim()) {
+      const existing = this.getProject(projectId);
+      if (existing && existing.cloudDocsRootToken !== snapshot.rootFolderToken.trim()) {
+        this.updateProjectConfig(projectId, (cur) => ({
+          ...cur,
+          cloudDocsRootToken: snapshot.rootFolderToken.trim(),
+        }));
+      }
+    }
+  }
 }

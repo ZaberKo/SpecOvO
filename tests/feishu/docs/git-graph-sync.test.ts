@@ -1266,4 +1266,113 @@ describe("Git Graph Schemas, Collector & Hash-Deduplicated Docx Sync", () => {
     expect(upgradedViaDataSync.reason).toBe("rebuilt");
     expect(upgradedViaDataSync.contentHash).not.toBe(upgraded.boardDataHash);
   });
+
+  it("attributes parallel --no-ff merged workflows strictly via M^1..M (without hijacking earlier workflow commits) and preserves numstat on root-level directory renames", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "specovo-git-graph-parallel-"));
+    try {
+      const homeDir = path.join(tempDir, "home");
+      const repoDir = path.join(tempDir, "repo");
+      fs.mkdirSync(path.join(repoDir, "sub"), { recursive: true });
+      await runGit(repoDir, ["init", "--initial-branch=main"]);
+      await runGit(repoDir, ["config", "user.email", "test@specovo.local"]);
+      await runGit(repoDir, ["config", "user.name", "SpecOvO Test"]);
+      fs.writeFileSync(path.join(repoDir, "sub", "moved.ts"), "line1\nline2\n", "utf8");
+      await runGit(repoDir, ["add", "."]);
+      await runGit(repoDir, ["commit", "-m", "chore: base"]);
+      const sharedBaseSha = (await runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+
+      // Branch wf-a and wf-b BOTH from sharedBaseSha
+      await runGit(repoDir, ["checkout", "-b", "specovo/wf-a", sharedBaseSha]);
+      await runGit(repoDir, ["mv", "sub/moved.ts", "moved.ts"]);
+      fs.writeFileSync(path.join(repoDir, "moved.ts"), "line1\nline2\nline3\n", "utf8");
+      await runGit(repoDir, ["add", "."]);
+      await runGit(repoDir, ["commit", "-m", "feat(wf-a): move file to repo root"]);
+      const wfACommit = (await runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+
+      await runGit(repoDir, ["checkout", "-b", "specovo/wf-b", sharedBaseSha]);
+      fs.writeFileSync(path.join(repoDir, "b.ts"), "export const b = 1;\n", "utf8");
+      await runGit(repoDir, ["add", "."]);
+      await runGit(repoDir, ["commit", "-m", "feat(wf-b): add b"]);
+      const wfBCommit = (await runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+
+      // Merge wf-a first, then wf-b onto main via --no-ff
+      await runGit(repoDir, ["checkout", "main"]);
+      await runGit(repoDir, ["merge", "--no-ff", "specovo/wf-a", "-m", "Merge wf-a"]);
+      const mergeASha = (await runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      await runGit(repoDir, ["branch", "-D", "specovo/wf-a"]);
+
+      await runGit(repoDir, ["merge", "--no-ff", "specovo/wf-b", "-m", "Merge wf-b"]);
+      const mergeBSha = (await runGit(repoDir, ["rev-parse", "HEAD"])).stdout.trim();
+      await runGit(repoDir, ["branch", "-D", "specovo/wf-b"]);
+
+      const store = new SpecovoStore({ homeDir, env: {} });
+      store.initializeSync();
+      store.writeProjectConfig("parallel-proj", {
+        name: "parallel-proj",
+        repoPath: repoDir,
+        chatId: "oc_parallel",
+        maintainers: ["ou_m1"],
+        members: [],
+        initialized: true,
+      });
+      store.writeWorkflowState("parallel-proj", "wf-a", {
+        slug: "wf-a",
+        project: "parallel-proj",
+        title: "Workflow A",
+        threadId: "omt_a",
+        requesterId: "ou_m1",
+        stage: "merged",
+        branch: "specovo/wf-a",
+        codeBaseSha: sharedBaseSha,
+        codeTargetBranch: "main",
+        codeCommitSha: mergeASha,
+        revisionRound: 1,
+        flaggedDecisions: [],
+        checkedDecisions: [],
+        approvalState: {},
+        createdAt: "2026-12-29T01:00:00.000Z",
+        updatedAt: "2026-12-29T01:10:00.000Z",
+        mergedAt: "2026-12-29T01:10:00.000Z",
+      });
+      store.writeWorkflowState("parallel-proj", "wf-b", {
+        slug: "wf-b",
+        project: "parallel-proj",
+        title: "Workflow B",
+        threadId: "omt_b",
+        requesterId: "ou_m1",
+        stage: "merged",
+        branch: "specovo/wf-b",
+        codeBaseSha: sharedBaseSha,
+        codeTargetBranch: "main",
+        codeCommitSha: mergeBSha,
+        revisionRound: 1,
+        flaggedDecisions: [],
+        checkedDecisions: [],
+        approvalState: {},
+        createdAt: "2026-12-29T01:05:00.000Z",
+        updatedAt: "2026-12-29T01:20:00.000Z",
+        mergedAt: "2026-12-29T01:20:00.000Z",
+      });
+
+      const snap = await collectProjectGitGraphSnapshot({
+        store,
+        projectId: "parallel-proj",
+      });
+      const wfASnap = snap.workflows.find((w) => w.slug === "wf-a")!;
+      const wfBSnap = snap.workflows.find((w) => w.slug === "wf-b")!;
+      expect(wfASnap.spanCommitShas).toContain(wfACommit);
+      expect(wfBSnap.spanCommitShas).toContain(wfBCommit);
+      // wf-b MUST NOT hijack wf-a's commits!
+      expect(wfBSnap.spanCommitShas).not.toContain(wfACommit);
+      expect(wfBSnap.spanCommitShas).not.toContain(mergeASha);
+
+      const wfACommitNode = snap.commits.find((c) => c.sha === wfACommit)!;
+      expect(wfACommitNode.workflowSlug).toBe("wf-a");
+      const movedFile = wfACommitNode.files?.find((f) => f.path === "moved.ts");
+      expect(movedFile).toBeDefined();
+      expect(movedFile?.additions).toBe(1);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -112,6 +112,7 @@ export class ProgressCardLifecycleManager {
     const codeCommitSha = task.codeCommitSha?.trim() || undefined;
 
     return {
+      ...(task.blockedFromStage ? { blockedFromStage: task.blockedFromStage } : {}),
       ...(targetBranch ? { targetBranch } : {}),
       ...(branch ? { branch } : {}),
       ...(requesterLabel ? { requesterLabel } : {}),

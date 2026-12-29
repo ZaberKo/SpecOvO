@@ -94,6 +94,10 @@ export interface DaemonGateway {
   getClient(projectId?: string): FeishuSdkClient | undefined;
   getBotOpenId?(): string | undefined;
   getBotName?(): string | undefined;
+  getGatewayHealth?(): {
+    readonly state: 'connected' | 'failed' | 'stopped';
+    readonly error?: string;
+  };
   listActiveProjectIds(): string[];
 }
 
@@ -902,6 +906,19 @@ export class SpecovoDaemon {
 
   private publishStatus(state: DaemonLifecycleState, stopReason?: string): void {
     const nowIso = this.now().toISOString();
+    const gwHealth = state === 'running' ? this.gateway?.getGatewayHealth?.() : undefined;
+    const effectiveProjects: DaemonProjectRuntime[] =
+      gwHealth && gwHealth.state === 'failed'
+        ? this.projectRuntimes.map((proj) =>
+            proj.gateway === 'connected'
+              ? {
+                  id: proj.id,
+                  gateway: 'failed',
+                  ...(gwHealth.error ? { error: gwHealth.error } : {}),
+                }
+              : proj,
+          )
+        : this.projectRuntimes;
     const status: DaemonRuntimeStatus = {
       pid: this.pid,
       state,
@@ -910,10 +927,14 @@ export class SpecovoDaemon {
       updatedAt: nowIso,
       ...(state === 'stopped' || state === 'failed' ? { stoppedAt: nowIso } : {}),
       ...(stopReason !== undefined ? { stopReason } : {}),
-      projects: this.projectRuntimes,
+      projects: effectiveProjects,
       recoveredSessions: this.recoveredSessions,
       heartbeats: this.recoveredHeartbeats,
-      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      ...(this.lastError !== undefined
+        ? { lastError: this.lastError }
+        : gwHealth?.state === 'failed' && gwHealth.error
+          ? { lastError: gwHealth.error }
+          : {}),
     };
     writeDaemonStatus(this.runtimePaths, status);
   }

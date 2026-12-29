@@ -11,6 +11,7 @@ export const SESSION_CURSOR_FILE_NAME = 'cursor.json';
 export const THREAD_PENDING_FILES_FILE_NAME = 'pending-files.json';
 export const ACTIVE_STREAMS_FILE_NAME = 'active-streams.json';
 export const BOT_CARDS_FILE_NAME = 'bot-cards.json';
+export const CLOUD_DOCS_MIRROR_FILE_NAME = 'cloud-docs-mirror.json';
 export const PROJECT_SCRATCH_TMP_DIR_NAME = 'tmp';
 export const PROJECT_ATTACHMENTS_DIR_NAME = 'attachments';
 export const RESERVED_WORKFLOW_SLUGS: ReadonlySet<string> = new Set([
@@ -386,6 +387,7 @@ export interface SpecovoPaths {
   projectMemoryPath(project: string): string;
   stateDir(project: string): string;
   botCardsStatePath(projectId: string): string;
+  cloudDocsMirrorStatePath(projectId: string): string;
   workflowStatePath(projectId: string, slug: string): string;
   worktreesDir(projectId: string): string;
   worktreeDir(projectId: string, slug: string): string;
@@ -572,6 +574,12 @@ export function createSpecovoPaths(specovoHome: string): SpecovoPaths {
       return assertPathWithinBoundary(
         stateDir(projectId),
         path.join(stateDir(projectId), BOT_CARDS_FILE_NAME),
+      );
+    },
+    cloudDocsMirrorStatePath(projectId: string): string {
+      return assertPathWithinBoundary(
+        stateDir(projectId),
+        path.join(stateDir(projectId), CLOUD_DOCS_MIRROR_FILE_NAME),
       );
     },
     workflowStatePath(projectId: string, slug: string): string {

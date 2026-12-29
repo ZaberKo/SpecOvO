@@ -318,6 +318,7 @@ export class GateWorkflowEngine {
     let mirror = this.mirrors.get(projectId);
     if (!mirror) {
       const project = this.store.readProjectConfig(projectId);
+      const savedSnapshot = this.store.readProjectCloudDocsMirrorSnapshot(projectId);
       const effectiveOrigin =
         this.options.cloudDocsDomainOrigin ??
         resolveFeishuWebOrigin(this.store.readFeishuConfig());
@@ -327,6 +328,10 @@ export class GateWorkflowEngine {
         ...(project.cloudDocsRootToken
           ? { rootFolderToken: project.cloudDocsRootToken }
           : {}),
+        ...(savedSnapshot ? { initialSnapshot: savedSnapshot } : {}),
+        onSnapshotChanged: (snap) => {
+          this.store.writeProjectCloudDocsMirrorSnapshot(projectId, snap);
+        },
         domainOrigin: effectiveOrigin,
       });
       this.mirrors.set(projectId, mirror);
@@ -804,12 +809,22 @@ export class GateWorkflowEngine {
     slug: string,
     summary: string,
   ): Promise<void> {
+    let blockedFromStage: WorkflowStage | undefined;
     try {
-      this.store.updateWorkflowState(projectId, slug, (current) =>
-        !isActiveChangeStage(current.stage)
-          ? current
-          : { ...current, stage: 'blocked', updatedAt: this.nowFn().toISOString() },
-      );
+      const updated = this.store.updateWorkflowState(projectId, slug, (current) => {
+        if (!isActiveChangeStage(current.stage)) {
+          return current;
+        }
+        const prevStage =
+          current.stage !== 'blocked' ? current.stage : current.blockedFromStage;
+        return {
+          ...current,
+          stage: 'blocked',
+          ...(prevStage ? { blockedFromStage: prevStage } : {}),
+          updatedAt: this.nowFn().toISOString(),
+        };
+      });
+      blockedFromStage = updated.blockedFromStage;
     } catch (error) {
       this.logger.error('Failed to persist blocked stage', {
         error: errorMessage(error),
@@ -818,6 +833,7 @@ export class GateWorkflowEngine {
     const sanitizedSummary = sanitizeFeishuErrorMessage(summary);
     await this.progressLifecycle.updateProgressCard(projectId, slug, {
       stage: 'blocked',
+      ...(blockedFromStage ? { blockedFromStage } : {}),
       errorSummary: sanitizedSummary,
     });
     await this.syncTaskOutbound(projectId, slug);

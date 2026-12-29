@@ -163,7 +163,10 @@ export class ProjectDashboardController {
     });
   }
 
-  private async resolveMemberNames(projectId: string): Promise<ReadonlyMap<string, string>> {
+  private async resolveMemberNames(
+    projectId: string,
+    timeoutMs?: number,
+  ): Promise<ReadonlyMap<string, string>> {
     const project = this.store.getProject(projectId);
     if (!project) {
       return new Map();
@@ -175,11 +178,21 @@ export class ProjectDashboardController {
     } catch {
       client = undefined;
     }
-    return this.memberNameCache.resolveForWorkflows({
+    const lookupPromise = this.memberNameCache.resolveForWorkflows({
       chatId: project.chatId,
       tasks,
       ...(client ? { client } : {}),
     });
+    if (timeoutMs === undefined || timeoutMs <= 0) {
+      return lookupPromise;
+    }
+    return Promise.race([
+      lookupPromise,
+      new Promise<ReadonlyMap<string, string>>((resolve) => {
+        const timer = setTimeout(() => resolve(new Map()), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
   }
 
   public async ensureProjectDashboard(
@@ -567,9 +580,29 @@ export class ProjectDashboardController {
       };
     }
     try {
-      await this.onAbandonTask(project.name, taskSlug, operatorId);
+      const abandonPromise = Promise.resolve(
+        this.onAbandonTask(project.name, taskSlug, operatorId),
+      );
+      const outcome = await Promise.race([
+        abandonPromise.then(() => "done" as const),
+        new Promise<"budget">((resolve) => {
+          const timer = setTimeout(() => resolve("budget"), 1_800);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome === "budget") {
+        void abandonPromise
+          .then(() => this.refreshProjectDashboard(project.name))
+          .catch((err) => this.onBackgroundError?.(project.name, err));
+        return {
+          toast: {
+            type: "info",
+            content: `Abandoning workflow "${taskSlug}" in background...`,
+          },
+        };
+      }
       const cachedBoardUrl = this.boardDocSync?.getBoardDocUrl(project.name);
-      const memberNames = await this.resolveMemberNames(project.name);
+      const memberNames = await this.resolveMemberNames(project.name, 600);
       void this.trySyncBoardDoc(project.name);
       return {
         toast: { type: "success", content: `Abandoned workflow "${taskSlug}".` },
@@ -584,7 +617,7 @@ export class ProjectDashboardController {
         },
       };
     } catch (error) {
-      const memberNames = await this.resolveMemberNames(project.name);
+      const memberNames = await this.resolveMemberNames(project.name, 600);
       return {
         toast: {
           type: "error",
@@ -667,13 +700,34 @@ export class ProjectDashboardController {
       };
     }
     try {
-      const res = await this.onPairedRevert({
-        projectId: project.name,
-        taskSlug,
-        operatorId,
-        codeCommitSha: primarySha,
-      });
-      const memberNames = await this.resolveMemberNames(project.name);
+      const revertPromise = Promise.resolve(
+        this.onPairedRevert({
+          projectId: project.name,
+          taskSlug,
+          operatorId,
+          codeCommitSha: primarySha,
+        }),
+      );
+      const outcome = await Promise.race([
+        revertPromise.then((res) => ({ kind: "done" as const, res })),
+        new Promise<{ kind: "budget" }>((resolve) => {
+          const timer = setTimeout(() => resolve({ kind: "budget" }), 1_800);
+          timer.unref?.();
+        }),
+      ]);
+      if (outcome.kind === "budget") {
+        void revertPromise
+          .then(() => this.refreshProjectDashboard(project.name))
+          .catch((err) => this.onBackgroundError?.(project.name, err));
+        return {
+          toast: {
+            type: "info",
+            content: `Reverting "${taskSlug}" in background...`,
+          },
+        };
+      }
+      const res = outcome.res;
+      const memberNames = await this.resolveMemberNames(project.name, 600);
       if (!res.ok) {
         return {
           toast: {

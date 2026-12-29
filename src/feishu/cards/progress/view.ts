@@ -12,6 +12,8 @@ import {
   buildStyledCollapsiblePanel,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
+  MAX_SAFE_CARDKIT_JSON_BYTES,
+  neutralizeNonFeishuMarkdownImages,
   sanitizeCardUrl,
 } from "../schema-guard.js";
 import {
@@ -44,6 +46,7 @@ export interface ThreadProgressCardState {
   requesterId: string;
   requesterLabel?: string;
   stage: ChangeLifecycleStage;
+  blockedFromStage?: ChangeLifecycleStage;
   targetBranch?: string;
   branch?: string;
   coderSummary?: string;
@@ -599,7 +602,9 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
         {
           tag: "markdown",
           element_id: "progress_summary",
-          content: buildVerticalStepperMarkdown(state, statusText),
+          content: neutralizeNonFeishuMarkdownImages(
+            buildVerticalStepperMarkdown(state, statusText),
+          ),
         },
       ],
     }),
@@ -626,7 +631,7 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
           {
             tag: "markdown",
             element_id: "prog_error_md",
-            content: statusText,
+            content: neutralizeNonFeishuMarkdownImages(statusText),
           },
           {
             tag: "markdown",
@@ -643,13 +648,33 @@ export function buildThreadProgressCard(state: ThreadProgressCardState): CardKit
   if (checklist.length > 0) {
     const doneCount = checklist.filter((item) => item.completed).length;
     const panelTitle = `Tasks (${doneCount} / ${checklist.length})`;
-    const checklistLines = checklist
-      .map((item) => {
-        const mark = item.completed ? "[x]" : "[ ]";
-        const prefix = item.id ? `${escapeCardMarkdownText(item.id)} ` : "";
-        return `- ${mark} ${prefix}${escapeCardMarkdownText(item.label)}`;
-      })
-      .join("\n");
+    const formattedLines = checklist.map((item) => {
+      const mark = item.completed ? "[x]" : "[ ]";
+      const prefix = item.id ? `${escapeCardMarkdownText(item.id)} ` : "";
+      const safeLabel = item.label.length > 240 ? `${item.label.slice(0, 237)}...` : item.label;
+      return neutralizeNonFeishuMarkdownImages(
+        `- ${mark} ${prefix}${escapeCardMarkdownText(safeLabel)}`,
+      );
+    });
+    let checklistLines = formattedLines.join("\n");
+    if (Buffer.byteLength(checklistLines, "utf8") > MAX_SAFE_CARDKIT_JSON_BYTES - 6_000) {
+      const kept: string[] = [];
+      let usedBytes = 0;
+      const maxChecklistBytes = MAX_SAFE_CARDKIT_JSON_BYTES - 7_000;
+      for (const line of formattedLines) {
+        const lineBytes = Buffer.byteLength(line, "utf8") + 1;
+        if (usedBytes + lineBytes > maxChecklistBytes) {
+          break;
+        }
+        kept.push(line);
+        usedBytes += lineBytes;
+      }
+      const omitted = formattedLines.length - kept.length;
+      if (omitted > 0) {
+        kept.push(`- … *+${omitted} more task(s) in tasks.md*`);
+      }
+      checklistLines = kept.join("\n");
+    }
 
     elements.push(
       buildStyledCollapsiblePanel({

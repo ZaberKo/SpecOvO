@@ -392,23 +392,36 @@ export class ThreadProgressCardController {
 
     this.stopHeartbeat();
 
-    if (this.onAbandonAndClose) {
-      await this.onAbandonAndClose({
-        operatorId,
-        taskSlug: this.state.taskSlug,
-      });
-    }
     this.state = {
       ...this.state,
       stage: "abandoned",
       pendingAbandonConfirm: false,
       currentAction: "Worktree deleted",
     };
-    await this.tryUnpinMessage();
-    return this.respondWithRawCard({
+    const response = this.respondWithRawCard({
       type: "info",
       content: "Workflow abandoned and closed.",
     });
+
+    const abandonWork = (async (): Promise<void> => {
+      if (this.onAbandonAndClose) {
+        await this.onAbandonAndClose({
+          operatorId,
+          taskSlug: this.state.taskSlug,
+        });
+      }
+      await this.tryUnpinMessage();
+    })();
+
+    await Promise.race([
+      abandonWork,
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1_800);
+        timer.unref?.();
+      }),
+    ]);
+
+    return response;
   }
 
   private async handleRetry(
@@ -435,24 +448,35 @@ export class ThreadProgressCardController {
       };
     }
 
+    const restoredStage: ChangeLifecycleStage =
+      this.state.blockedFromStage &&
+      this.state.blockedFromStage !== "blocked" &&
+      !isTerminalWorkflowStage(this.state.blockedFromStage)
+        ? this.state.blockedFromStage
+        : "coding";
+
     this.state = {
       ...this.state,
-      stage: "coding",
+      stage: restoredStage,
+      blockedFromStage: undefined,
       pendingAbandonConfirm: false,
       errorSummary: undefined,
       currentAction: "Retrying execution...",
     };
-    this.syncHeartbeatForStage("coding");
+    this.syncHeartbeatForStage(restoredStage);
+    // Bump `this.sequence += 2` for the raw callback return BEFORE dispatching `onRetry`
+    // so any background `card.update` pushed by `onRetry` uses a higher sequence number.
+    const response = this.respondWithRawCard({
+      type: "success",
+      content: "Retry started.",
+    });
     if (this.onRetry) {
       await this.onRetry({
         operatorId,
         taskSlug: this.state.taskSlug,
       });
     }
-    return this.respondWithRawCard({
-      type: "success",
-      content: "Retry started.",
-    });
+    return response;
   }
 
   private async respondAlreadyTerminal(): Promise<FeishuCardActionResponse> {

@@ -156,6 +156,7 @@
           )
         : '',
       readiness,
+      ahead,
       targetBranch,
       baseRef,
       showReadiness: Boolean(readiness || wf.isActive || isNeedsDecisionStage(wf.stage)),
@@ -406,7 +407,7 @@
                   <span>{copiedKey === 'merge' ? copiedFeedback : t.copyMergePrompt}</span>
                 </button>
               </div>
-            {:else}
+            {:else if wfVM.ahead === 0 && wfVM.spanCommits.length === 0}
               <p class="m-0 text-[12px] text-[var(--ink-secondary)]">
                 {t.waitingForImplCommits(wfVM.baseRef)}
               </p>

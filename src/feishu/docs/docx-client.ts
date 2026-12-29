@@ -236,34 +236,125 @@ export async function replaceDocumentDescendants(
     parent_id: block.parent_id ?? params.documentId,
   }));
 
-  const insertRes = await params.client.docx.documentBlockDescendant.create({
-    path: {
-      document_id: params.documentId,
-      block_id: params.documentId,
-    },
-    data: {
-      children_id: params.rootBlockIds,
-      descendants: descendants as unknown as SdkDescendantPayload,
-      index: params.insertIndex ?? 0,
-    },
-  });
-  if (insertRes.code !== undefined && insertRes.code !== 0) {
-    const prefix = params.errorContext ?? `Failed to populate Cloud Doc "${params.documentId}"`;
-    throw new DocxBlockApiError(`${prefix}: ${insertRes.msg ?? String(insertRes.code)}`, insertRes.code);
+  const MAX_BATCH_ROOT_BLOCKS = 50;
+  const MAX_BATCH_TOTAL_BLOCKS = 500;
+
+  if (
+    params.rootBlockIds.length <= MAX_BATCH_ROOT_BLOCKS &&
+    descendants.length <= MAX_BATCH_TOTAL_BLOCKS
+  ) {
+    const insertRes = await params.client.docx.documentBlockDescendant.create({
+      path: {
+        document_id: params.documentId,
+        block_id: params.documentId,
+      },
+      data: {
+        children_id: params.rootBlockIds,
+        descendants: descendants as unknown as SdkDescendantPayload,
+        index: params.insertIndex ?? 0,
+      },
+    });
+    if (insertRes.code !== undefined && insertRes.code !== 0) {
+      const prefix = params.errorContext ?? `Failed to populate Cloud Doc "${params.documentId}"`;
+      throw new DocxBlockApiError(
+        `${prefix}: ${insertRes.msg ?? String(insertRes.code)}`,
+        insertRes.code,
+      );
+    }
+    const relations = (
+      insertRes.data as
+        | {
+            block_id_relations?: Array<{ temporary_block_id?: string; block_id?: string }>;
+          }
+        | undefined
+    )?.block_id_relations;
+    for (const rel of relations ?? []) {
+      if (rel.temporary_block_id && rel.block_id) {
+        blockIdMap.set(rel.temporary_block_id, rel.block_id);
+      }
+    }
+    return { blockIdMap };
   }
 
-  const relations = (
-    insertRes.data as
-      | {
-          block_id_relations?: Array<{ temporary_block_id?: string; block_id?: string }>;
-        }
-      | undefined
-  )?.block_id_relations;
-  for (const rel of relations ?? []) {
-    if (rel.temporary_block_id && rel.block_id) {
-      blockIdMap.set(rel.temporary_block_id, rel.block_id);
-    }
+  // Build subtree lookup by `block_id` / `children` so large documents chunk cleanly
+  // without ever splitting a parent table/list block from its nested child blocks.
+  const byId = new Map<string, (typeof descendants)[number]>();
+  for (const node of descendants) {
+    byId.set(node.block_id, node);
   }
+  const collectSubtree = (rootId: string): Array<(typeof descendants)[number]> => {
+    const collected: Array<(typeof descendants)[number]> = [];
+    const seen = new Set<string>();
+    const visit = (id: string): void => {
+      if (seen.has(id)) return;
+      const node = byId.get(id);
+      if (!node) return;
+      seen.add(id);
+      collected.push(node);
+      for (const childId of node.children ?? []) {
+        visit(childId);
+      }
+    };
+    visit(rootId);
+    return collected;
+  };
+
+  let batchRoots: string[] = [];
+  let batchDescendants: Array<(typeof descendants)[number]> = [];
+  let nextIndex = params.insertIndex ?? 0;
+
+  const flushBatch = async (): Promise<void> => {
+    if (batchRoots.length === 0) {
+      return;
+    }
+    const insertRes = await params.client.docx.documentBlockDescendant.create({
+      path: {
+        document_id: params.documentId,
+        block_id: params.documentId,
+      },
+      data: {
+        children_id: batchRoots,
+        descendants: batchDescendants as unknown as SdkDescendantPayload,
+        index: nextIndex,
+      },
+    });
+    if (insertRes.code !== undefined && insertRes.code !== 0) {
+      const prefix = params.errorContext ?? `Failed to populate Cloud Doc "${params.documentId}"`;
+      throw new DocxBlockApiError(
+        `${prefix}: ${insertRes.msg ?? String(insertRes.code)}`,
+        insertRes.code,
+      );
+    }
+    const relations = (
+      insertRes.data as
+        | {
+            block_id_relations?: Array<{ temporary_block_id?: string; block_id?: string }>;
+          }
+        | undefined
+    )?.block_id_relations;
+    for (const rel of relations ?? []) {
+      if (rel.temporary_block_id && rel.block_id) {
+        blockIdMap.set(rel.temporary_block_id, rel.block_id);
+      }
+    }
+    nextIndex += batchRoots.length;
+    batchRoots = [];
+    batchDescendants = [];
+  };
+
+  for (const rootId of params.rootBlockIds) {
+    const subtree = collectSubtree(rootId);
+    if (
+      batchRoots.length > 0 &&
+      (batchRoots.length + 1 > MAX_BATCH_ROOT_BLOCKS ||
+        batchDescendants.length + subtree.length > MAX_BATCH_TOTAL_BLOCKS)
+    ) {
+      await flushBatch();
+    }
+    batchRoots.push(rootId);
+    batchDescendants.push(...subtree);
+  }
+  await flushBatch();
 
   return { blockIdMap };
 }

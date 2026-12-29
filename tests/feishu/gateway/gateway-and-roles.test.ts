@@ -1792,4 +1792,93 @@ describe("Task 2.2: Single Global Feishu Bot Gateway, Multi-Group Role Sync & Un
       await fs.rm(tempHome, { recursive: true, force: true });
     }
   });
+
+  it("detects terminal WSClient failure via getGatewayHealth() and recreates WSClient on checkWsWatchdogAndHeal()", async () => {
+    const tempHome = await fs.mkdtemp(path.join(os.tmpdir(), "specovo-ws-watchdog-"));
+    try {
+      const store = new SpecovoStore({ homeDir: tempHome, env: {} });
+      store.initializeSync();
+      store.writeFeishuConfig({
+        appId: "cli_watchdog_app",
+        appSecretEnvVar: "SPECOVO_FEISHU_APP_SECRET",
+        globalAdmins: ["ou_admin_1"],
+      });
+
+      const createdWsClients: Array<{
+        started: boolean;
+        closed: boolean;
+        state: string;
+        start: () => Promise<void>;
+        close: () => void;
+        getConnectionStatus: () => { state: string; lastError?: string };
+      }> = [];
+      let reconnectedCalls = 0;
+
+      const gateway = new GlobalFeishuGateway({
+        store: {
+          homeDir: tempHome,
+          readFeishuConfig: () => store.readFeishuConfig(),
+          getProject: (id) => store.getProject(id),
+          listProjects: () => store.listProjects(),
+          updateProjectRoles: (id, roles) => store.updateProjectRoles(id, roles),
+        },
+        env: { SPECOVO_FEISHU_APP_SECRET: "sec_watchdog_probe" },
+        syncRolesOnStart: false,
+        watchdogIntervalMs: 0,
+        onReconnected: () => {
+          reconnectedCalls += 1;
+        },
+        onOrchestratorTurn: () => {},
+        createSdkClient: () =>
+          ({
+            request: async () => ({ code: 0 }),
+          }) as unknown as FeishuSdkClient,
+        createWsClient: () => {
+          const ws = {
+            started: false,
+            closed: false,
+            state: "connected",
+            async start() {
+              ws.started = true;
+            },
+            close() {
+              ws.closed = true;
+            },
+            getConnectionStatus() {
+              return {
+                state: ws.state,
+                ...(ws.state === "failed" ? { lastError: "system_busy" } : {}),
+              };
+            },
+          };
+          createdWsClients.push(ws);
+          return ws as unknown as FeishuWsClientLike;
+        },
+      });
+
+      await gateway.startAll();
+      expect(createdWsClients).toHaveLength(1);
+      expect(gateway.getGatewayHealth().state).toBe("connected");
+
+      // Simulate SDK entering terminal failed state (`system_busy`)
+      createdWsClients[0]!.state = "failed";
+      expect(gateway.getGatewayHealth()).toEqual({
+        state: "failed",
+        error: "system_busy",
+      });
+
+      // Watchdog tick closes dead WSClient #1 and reconnects WSClient #2
+      const healed = await gateway.checkWsWatchdogAndHeal();
+      expect(healed).toBe(true);
+      expect(createdWsClients[0]!.closed).toBe(true);
+      expect(createdWsClients).toHaveLength(2);
+      expect(createdWsClients[1]!.started).toBe(true);
+      expect(reconnectedCalls).toBe(1);
+      expect(gateway.getGatewayHealth().state).toBe("connected");
+
+      gateway.stopAll();
+    } finally {
+      await fs.rm(tempHome, { recursive: true, force: true });
+    }
+  });
 });

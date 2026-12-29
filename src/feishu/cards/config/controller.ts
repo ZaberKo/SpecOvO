@@ -73,6 +73,7 @@ export class ConfigPanelController {
   private readonly closeDeleteDelayMs: number;
   private readonly onConfigUpdated?: ConfigPanelControllerOptions["onConfigUpdated"];
   private readonly activeEphemeralMessages = new Map<string, string>();
+  private readonly ephemeralSlotQueues = new Map<string, Promise<unknown>>();
   private readonly pendingCloseDeletes = new Set<Promise<void>>();
   private readonly pendingCloseTimers = new Set<NodeJS.Timeout>();
 
@@ -212,34 +213,54 @@ export class ConfigPanelController {
       throw new Error("recipientOpenId is required to send an ephemeral Project Config Card.");
     }
     const project = this.store.readProjectConfig(projectId);
-    const client = this.getClient(projectId);
     const ephemeralKey = `${project.name}:${cleanOpenId}`;
-    const prevMessageId = this.activeEphemeralMessages.get(ephemeralKey);
-    if (prevMessageId) {
-      this.activeEphemeralMessages.delete(ephemeralKey);
-      await tryDeleteEphemeralCard(client, prevMessageId);
-    }
-    const readOnly = this.isReadOnlyForOperator("project", project.name, cleanOpenId);
-    const card = this.buildProjectConfigCard(projectId, {
-      dismissible: true,
-      ephemeral: true,
-      openedByOpenId: cleanOpenId,
-      ...(readOnly ? { readOnly: true } : {}),
+    const prevQueue = this.ephemeralSlotQueues.get(ephemeralKey) ?? Promise.resolve();
+    const run = prevQueue
+      .catch(() => undefined)
+      .then(async () => {
+        const client = this.getClient(projectId);
+        const prevMessageId = this.activeEphemeralMessages.get(ephemeralKey);
+        if (prevMessageId) {
+          this.activeEphemeralMessages.delete(ephemeralKey);
+          await tryDeleteEphemeralCard(client, prevMessageId);
+        }
+        const readOnly = this.isReadOnlyForOperator("project", project.name, cleanOpenId);
+        const card = this.buildProjectConfigCard(projectId, {
+          dismissible: true,
+          ephemeral: true,
+          openedByOpenId: cleanOpenId,
+          ...(readOnly ? { readOnly: true } : {}),
+        });
+        const sent = await sendEphemeralCard({
+          client,
+          chatId: project.chatId,
+          openId: cleanOpenId,
+          card,
+          cardLabel: "Config Card",
+        });
+        if (sent.messageId) {
+          this.activeEphemeralMessages.delete(ephemeralKey);
+          this.activeEphemeralMessages.set(ephemeralKey, sent.messageId);
+          while (this.activeEphemeralMessages.size > 500) {
+            const oldestKey = this.activeEphemeralMessages.keys().next().value;
+            if (oldestKey === undefined) {
+              break;
+            }
+            this.activeEphemeralMessages.delete(oldestKey);
+          }
+        }
+        return {
+          cardId: sent.messageId || "ephemeral",
+          messageId: sent.messageId,
+        };
+      });
+    this.ephemeralSlotQueues.set(ephemeralKey, run);
+    void run.finally(() => {
+      if (this.ephemeralSlotQueues.get(ephemeralKey) === run) {
+        this.ephemeralSlotQueues.delete(ephemeralKey);
+      }
     });
-    const sent = await sendEphemeralCard({
-      client,
-      chatId: project.chatId,
-      openId: cleanOpenId,
-      card,
-      cardLabel: "Config Card",
-    });
-    if (sent.messageId) {
-      this.activeEphemeralMessages.set(ephemeralKey, sent.messageId);
-    }
-    return {
-      cardId: sent.messageId || "ephemeral",
-      messageId: sent.messageId,
-    };
+    return run;
   }
 
   public async sendProjectConfigCardToGroup(

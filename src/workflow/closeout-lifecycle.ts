@@ -842,31 +842,45 @@ export class CloseoutLifecycleManager {
       slug,
     );
     const isPostAcceptanceMergeRetry = task.approvalState.gate2?.status === 'approved';
-    const nextStage: WorkflowStage = isPostAcceptanceMergeRetry
+    const fallbackNextStage: WorkflowStage = isPostAcceptanceMergeRetry
       ? 'merging'
       : task.approvalState.gate1?.status === 'approved'
         ? 'coding'
         : 'intake';
-    this.deps.store.updateWorkflowState(projectId, slug, (current) => ({
-      ...current,
-      stage: nextStage,
-      updatedAt: this.deps.now().toISOString(),
-    }));
+    const nextStage: WorkflowStage =
+      task.blockedFromStage &&
+      task.blockedFromStage !== 'blocked' &&
+      isActiveChangeStage(task.blockedFromStage)
+        ? task.blockedFromStage
+        : fallbackNextStage;
+    this.deps.store.updateWorkflowState(projectId, slug, (current) => {
+      const next: WorkflowState = {
+        ...current,
+        stage: nextStage,
+        updatedAt: this.deps.now().toISOString(),
+      };
+      delete next.blockedFromStage;
+      return next;
+    });
     await this.deps.progressLifecycle.updateProgressCard(projectId, slug, {
       stage: nextStage,
+      blockedFromStage: undefined,
       errorSummary: undefined,
-      currentAction: isPostAcceptanceMergeRetry
-        ? 'Retrying spec-sync via Orchestrator...'
-        : cleanGuidance
-          ? 'Retrying with supplemental thread guidance...'
-          : 'Retrying workflow execution...',
+      currentAction:
+        nextStage === 'merging' || isPostAcceptanceMergeRetry
+          ? 'Retrying spec-sync via Orchestrator...'
+          : cleanGuidance
+            ? 'Retrying with supplemental thread guidance...'
+            : 'Retrying workflow execution...',
     });
     await this.deps.syncTaskOutbound(projectId, slug);
 
     const updatedTask = this.deps.store.readWorkflowState(projectId, slug);
     const anchor = this.deps.resolveThreadReplyAnchor(project.name, updatedTask);
     const herdrController =
-      nextStage === 'coding'
+      nextStage === 'coding' ||
+      nextStage === 'verifying' ||
+      nextStage === 'outcome_review'
         ? await this.deps.herdrLifecycle.ensureTaskHerdrController(project, updatedTask)
         : undefined;
 

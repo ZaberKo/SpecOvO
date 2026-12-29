@@ -1859,5 +1859,57 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(JSON.stringify(finalCard2)).toContain("Done despite expired settings.");
       expect(mock2.updatedCards.get("card_1")!.length).toBeGreaterThanOrEqual(1);
     });
+
+    it("neutralizes non-Feishu Markdown images in ApprovalCard/ProgressCard, clamps oversized ApprovalCards <= 27.5 KB, and matches CommonMark multi-backtick code spans", async () => {
+      const { escapeCardMarkdownOutsideCode, MAX_SAFE_CARDKIT_JSON_BYTES } = await import(
+        "../../../src/feishu/cards/schema-guard.js"
+      );
+      const { parseReviewMarkdown } = await import(
+        "../../../src/feishu/docs/review-schema.js"
+      );
+
+      // 1. CommonMark N-backtick code span preserves `<script>` inside ` ``foo ` <script> bar`` ` while escaping outside
+      const escaped = escapeCardMarkdownOutsideCode("Safe ``foo ` <tag> bar`` and <outside>");
+      expect(escaped).toBe("Safe ``foo ` <tag> bar`` and &lt;outside&gt;");
+
+      // 2. Oversized 15-item ApprovalCard at Full zoom with `![arch](./arch.png)` inside code fence:
+      //    non-Feishu image syntax is neutralized and serialized JSON stays <= 27.5 KB!
+      const hugeBody = "Detailed verification step with concrete parameters and fallback edge cases. ".repeat(
+        60,
+      );
+      const mdLines = [
+        "# Large Architecture Review",
+        "",
+        "Verify byte budget clamping and Markdown image neutralization.",
+        "",
+      ];
+      for (let i = 1; i <= 15; i += 1) {
+        mdLines.push(
+          `${i}. Point ${i} summary. Why item ${i} matters. ${hugeBody}`,
+          "",
+          "   ```markdown",
+          "   ![diagram](./local-arch.png)",
+          "   ```",
+          "",
+        );
+      }
+      const submission = parseReviewMarkdown(mdLines.join("\n"));
+      const fullCard = buildMaintainerApprovalCard({
+        approvalSessionId: "sess_budget",
+        projectId: "proj-a",
+        taskSlug: "large-review",
+        phase: "plan",
+        revisionRound: 1,
+        riskTier: "green",
+        reviewSubmission: submission,
+        zoomLevel: "full",
+      });
+      const serialized = JSON.stringify(fullCard);
+      expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(
+        MAX_SAFE_CARDKIT_JSON_BYTES,
+      );
+      expect(serialized).not.toContain("![diagram](./local-arch.png)");
+      expect(serialized).toContain("!\u200B[diagram](./local-arch.png)");
+    });
   });
 });

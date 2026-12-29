@@ -23,6 +23,8 @@ import {
   escapeCardMarkdownOutsideCode,
   escapeCardMarkdownText,
   formatMarkdownTextTag,
+  MAX_SAFE_CARDKIT_JSON_BYTES,
+  neutralizeNonFeishuMarkdownImages,
 } from "../schema-guard.js";
 
 export const APPROVAL_CARD_ACTIONS = {
@@ -552,7 +554,9 @@ function buildApprovalLeadElements(
     {
       tag: "markdown",
       element_id: "approval_lead",
-      content: `${leadHeading}\n${escapeCardMarkdownOutsideCode(leadText)}`,
+      content: neutralizeNonFeishuMarkdownImages(
+        `${leadHeading}\n${escapeCardMarkdownOutsideCode(leadText)}`,
+      ),
     },
   ];
 }
@@ -623,7 +627,7 @@ function buildFullItemChildElements(params: {
     {
       tag: "markdown",
       element_id: `tf_md_${idx}`.slice(0, 20),
-      content: proseContent,
+      content: neutralizeNonFeishuMarkdownImages(proseContent),
     },
   ];
 
@@ -704,7 +708,7 @@ function buildFoldableItemsElements(params: {
       {
         tag: "markdown",
         element_id: "tf_coalesced_md",
-        content: lines.join("\n\n"),
+        content: neutralizeNonFeishuMarkdownImages(lines.join("\n\n")),
       },
     ];
     let remainingImgTagBudget = 140;
@@ -762,7 +766,7 @@ function buildFoldableItemsElements(params: {
         {
           tag: "markdown",
           element_id: `tf_md_${idx}`.slice(0, 20),
-          content: foldedContent,
+          content: neutralizeNonFeishuMarkdownImages(foldedContent),
         },
       ];
     }
@@ -979,11 +983,30 @@ function buildApprovalActionRow(params: {
   };
 }
 
+function clampUtf8Text(raw: string, maxBytes: number): string {
+  if (Buffer.byteLength(raw, "utf8") <= maxBytes) {
+    return raw;
+  }
+  const suffix = "\n\n… *(truncated to fit Feishu 30 KB card limit; switch to Brief/Points or inspect worktree spec)*";
+  const targetBytes = Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  let lo = 0;
+  let hi = raw.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(raw.slice(0, mid), "utf8") <= targetBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return `${raw.slice(0, lo).trimEnd()}${suffix}`;
+}
+
 function finalizeApprovalCard(params: {
   summary: string;
   elements: CardKitV2Element[];
 }): CardKitV2Card {
-  const card: CardKitV2Card = {
+  const buildCandidate = (elems: CardKitV2Element[]): CardKitV2Card => ({
     schema: "2.0",
     config: {
       width_mode: "fill",
@@ -994,9 +1017,76 @@ function finalizeApprovalCard(params: {
     },
     body: {
       vertical_spacing: "small",
-      elements: params.elements,
+      elements: elems,
     },
-  };
+  });
+
+  let card = buildCandidate(params.elements);
+  let byteLen = Buffer.byteLength(JSON.stringify(card), "utf8");
+  if (byteLen > MAX_SAFE_CARDKIT_JSON_BYTES) {
+    const itemBoxes: string[] = [];
+    const beforeItems: CardKitV2Element[] = [];
+    const afterItems: CardKitV2Element[] = [];
+    let seenItems = false;
+    for (const el of params.elements) {
+      const elId = "element_id" in el && typeof el.element_id === "string" ? el.element_id : "";
+      if (elId.startsWith("tf_box_") || elId === "tf_coalesced_md" || elId.startsWith("tf_cimg_")) {
+        seenItems = true;
+        if (el.tag === "markdown") {
+          itemBoxes.push(el.content);
+        } else if (el.tag === "interactive_container") {
+          for (const child of el.elements) {
+            if (child.tag === "markdown") {
+              itemBoxes.push(child.content);
+            }
+          }
+        }
+      } else if (!seenItems) {
+        beforeItems.push(el);
+      } else {
+        afterItems.push(el);
+      }
+    }
+    if (itemBoxes.length > 0) {
+      const joined = itemBoxes.join("\n\n");
+      const shellCard = buildCandidate([
+        ...beforeItems,
+        { tag: "markdown", element_id: "tf_coalesced_md", content: "" },
+        ...afterItems,
+      ]);
+      const shellBytes = Buffer.byteLength(JSON.stringify(shellCard), "utf8");
+      const budgetForItems = Math.max(512, MAX_SAFE_CARDKIT_JSON_BYTES - shellBytes - 256);
+      const clampedContent = neutralizeNonFeishuMarkdownImages(
+        clampUtf8Text(joined, budgetForItems),
+      );
+      card = buildCandidate([
+        ...beforeItems,
+        { tag: "markdown", element_id: "tf_coalesced_md", content: clampedContent },
+        ...afterItems,
+      ]);
+      byteLen = Buffer.byteLength(JSON.stringify(card), "utf8");
+    }
+    if (byteLen > MAX_SAFE_CARDKIT_JSON_BYTES) {
+      const leadIdx = card.body.elements.findIndex(
+        (el) => "element_id" in el && el.element_id === "approval_lead" && el.tag === "markdown",
+      );
+      if (leadIdx >= 0) {
+        const leadEl = card.body.elements[leadIdx] as {
+          tag: "markdown";
+          element_id: string;
+          content: string;
+        };
+        const excess = byteLen - MAX_SAFE_CARDKIT_JSON_BYTES + 256;
+        const currentLeadBytes = Buffer.byteLength(leadEl.content, "utf8");
+        const nextElements = [...card.body.elements];
+        nextElements[leadIdx] = {
+          ...leadEl,
+          content: clampUtf8Text(leadEl.content, Math.max(256, currentLeadBytes - excess)),
+        };
+        card = buildCandidate(nextElements);
+      }
+    }
+  }
 
   assertValidCardV2Schema(card);
   return card;
@@ -1100,7 +1190,9 @@ export function buildMaintainerApprovalCard(
           {
             tag: "markdown",
             element_id: "red_block_findings",
-            content: `**Blocking Findings**\n${findingBullets}`,
+            content: neutralizeNonFeishuMarkdownImages(
+              `**Blocking Findings**\n${findingBullets}`,
+            ),
           },
         ],
       }),

@@ -1,6 +1,7 @@
 import type { FeishuSdkClient } from "../../types.js";
 import {
   bumpSequenceAfterCollision,
+  CARDKIT_MAX_INT32_SEQUENCE,
   escapeCardMarkdownText,
   extractFeishuCardErrorInfo,
   isSequenceCollisionError,
@@ -28,7 +29,10 @@ export async function sealZombieStreamingCard(params: {
     return false;
   }
   const note = params.note?.trim() || "Interrupted by service restart";
-  let seq = Math.max(2, Math.floor(params.lastSequence ?? 1) + 50);
+  let seq = Math.min(
+    CARDKIT_MAX_INT32_SEQUENCE - 8,
+    Math.max(2, Math.floor(params.lastSequence ?? 1) + 50),
+  );
 
   const settingsFn = params.client.cardkit?.v1?.card?.settings;
   if (typeof settingsFn === "function") {
@@ -80,7 +84,10 @@ export async function sealZombieStreamingCard(params: {
 
   if (typeof updateElementFn === "function") {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      seq += 1;
+      if (seq >= CARDKIT_MAX_INT32_SEQUENCE) {
+        break;
+      }
+      seq = Math.min(CARDKIT_MAX_INT32_SEQUENCE, seq + 1);
       try {
         const res = await updateElementFn({
           path: { card_id: cardId, element_id: "str_stop_row" },

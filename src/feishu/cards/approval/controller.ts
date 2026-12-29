@@ -447,6 +447,7 @@ export class ApprovalCardsController {
 
       const remark = readStringField(formValue, actionValue, ["remark", "feedback"]);
       const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       const lockedCard = await this.commitApprovalResolution({
         handledById: operatorId,
         handledByName: operatorDisplayName,
@@ -454,7 +455,6 @@ export class ApprovalCardsController {
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
       });
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
       return {
         toast: {
@@ -514,6 +514,7 @@ export class ApprovalCardsController {
         (typeof event.action?.input_value === "string" ? event.action.input_value.trim() : "");
 
       const queuedBehindBusyThread = Boolean(this.options.isThreadBusy?.());
+      this.accountForCallbackCardReturn(isThreadMode, operatorId);
       const lockedCard = await this.commitApprovalResolution({
         handledById: operatorId,
         handledByName: operatorDisplayName,
@@ -522,7 +523,6 @@ export class ApprovalCardsController {
         source: isThreadMode ? "thread_card" : "dm_card",
         skipImmediateThreadPush: isThreadMode,
       });
-      this.accountForCallbackCardReturn(isThreadMode, operatorId);
 
       return {
         toast: {

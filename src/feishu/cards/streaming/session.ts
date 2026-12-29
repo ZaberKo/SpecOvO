@@ -20,7 +20,11 @@ import {
   sendCardKitMessage,
 } from "../card-transport.js";
 import {
+  bumpSequenceAfterCollision,
+  CARDKIT_MAX_INT32_SEQUENCE,
   escapeCardMarkdownText,
+  extractFeishuCardErrorInfo,
+  isSequenceCollisionError,
   neutralizeNonFeishuMarkdownImages,
   updateCardKitWithSequenceRetry,
 } from "../schema-guard.js";
@@ -1685,26 +1689,44 @@ export class StreamingReplyCardSession {
         return;
       }
       if (this.streamingModeActive) {
-        this.sequence += 1;
-        try {
-          const settingsRes = await this.client.cardkit.v1.card.settings({
-            path: { card_id: this.cardId },
-            data: {
-              settings: JSON.stringify({
-                config: {
-                  streaming_mode: false,
-                  summary: finalCard.config?.summary ?? { content: "SpecOvO reply" },
-                },
-              }),
-              sequence: this.sequence,
-              uuid: `close_${this.cardId}_${this.sequence}`,
-            },
-          });
-          if (settingsRes.code !== undefined && settingsRes.code !== 0) {
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          this.sequence = Math.min(
+            CARDKIT_MAX_INT32_SEQUENCE,
+            this.sequence + 1,
+          );
+          try {
+            const settingsRes = await this.client.cardkit.v1.card.settings({
+              path: { card_id: this.cardId },
+              data: {
+                settings: JSON.stringify({
+                  config: {
+                    streaming_mode: false,
+                    summary: finalCard.config?.summary ?? { content: "SpecOvO reply" },
+                  },
+                }),
+                sequence: this.sequence,
+                uuid: `close_${this.cardId}_${this.sequence}`,
+              },
+            });
+            if (settingsRes.code === undefined || settingsRes.code === 0) {
+              break;
+            }
+            const info = extractFeishuCardErrorInfo(settingsRes);
+            if (attempt < 2 && isSequenceCollisionError(info)) {
+              this.sequence = bumpSequenceAfterCollision(this.sequence, info.msg);
+              continue;
+            }
             this.streamingModeActive = false;
+            break;
+          } catch (err) {
+            const info = extractFeishuCardErrorInfo(err);
+            if (attempt < 2 && isSequenceCollisionError(info)) {
+              this.sequence = bumpSequenceAfterCollision(this.sequence, info.msg);
+              continue;
+            }
+            this.streamingModeActive = false;
+            break;
           }
-        } catch {
-          this.streamingModeActive = false;
         }
       }
 

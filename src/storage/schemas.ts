@@ -430,6 +430,7 @@ export const WorkflowStateSchema = Type.Object(
     requesterId: Type.String({ minLength: 1 }),
     requesterName: Type.Optional(Type.String()),
     stage: WorkflowStageSchema,
+    blockedFromStage: Type.Optional(WorkflowStageSchema),
     coder: Type.Optional(DevelopmentRoleConfigSchema),
     reviewer: Type.Optional(DevelopmentRoleConfigSchema),
     branch: Type.Optional(Type.String({ minLength: 1 })),

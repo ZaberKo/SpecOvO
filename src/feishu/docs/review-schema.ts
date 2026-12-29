@@ -1,3 +1,4 @@
+import { findMatchingBacktickClose } from "../cards/schema-guard.js";
 import { firstSentence, scanInlineMarkdownBalance } from "../cards/textfold.js";
 import type { GateKind } from "../types.js";
 
@@ -217,14 +218,13 @@ function extractImagesFromLineOutsideCode(
       while (i + ticks < line.length && line[i + ticks] === "`") {
         ticks += 1;
       }
-      const delim = "`".repeat(ticks);
-      const closeIdx = line.indexOf(delim, i + ticks);
+      const closeIdx = findMatchingBacktickClose(line, i, ticks);
       if (closeIdx !== -1) {
         out += line.slice(i, closeIdx + ticks);
         i = closeIdx + ticks;
         continue;
       }
-      out += delim;
+      out += "`".repeat(ticks);
       i += ticks;
       continue;
     }

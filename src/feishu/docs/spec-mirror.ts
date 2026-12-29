@@ -173,6 +173,7 @@ export interface SpecCloudDocsMirrorOptions {
   projectId: string;
   rootFolderToken?: string;
   initialSnapshot?: Partial<CloudDocsMirrorSnapshot>;
+  onSnapshotChanged?: (snapshot: CloudDocsMirrorSnapshot) => void;
   domainOrigin?: string;
 }
 
@@ -186,6 +187,7 @@ export class SpecCloudDocsMirror {
   private readonly client: FeishuSdkClient;
   private readonly projectId: string;
   private readonly domainOrigin: string;
+  private readonly onSnapshotChanged?: (snapshot: CloudDocsMirrorSnapshot) => void;
 
   private rootFolderToken: string;
   private specsFolderToken?: string;
@@ -200,6 +202,7 @@ export class SpecCloudDocsMirror {
     this.client = options.client;
     this.projectId = options.projectId;
     this.domainOrigin = (options.domainOrigin ?? "https://feishu.cn").replace(/\/+$/, "");
+    this.onSnapshotChanged = options.onSnapshotChanged;
     this.rootFolderToken =
       options.rootFolderToken?.trim() ?? options.initialSnapshot?.rootFolderToken?.trim() ?? "";
 
@@ -247,26 +250,42 @@ export class SpecCloudDocsMirror {
    * Ensure the root Cloud Docs directory structure exists:
    * `<projectRoot>/`, `<projectRoot>/specs/`, `<projectRoot>/changes/`, `<projectRoot>/changes/archive/`.
    */
+  private emitSnapshotChanged(): void {
+    try {
+      this.onSnapshotChanged?.(this.getSnapshot());
+    } catch {
+      // Best-effort snapshot persistence must never abort Cloud Docs synchronization.
+    }
+  }
+
   async ensureBaseFolders(parentRootToken = ""): Promise<{
     rootFolderToken: string;
     specsFolderToken: string;
     changesFolderToken: string;
     archiveFolderToken: string;
   }> {
+    let changed = false;
     if (!this.rootFolderToken) {
       this.rootFolderToken = await this.createDriveFolder(
         `SpecOvO - ${this.projectId} (spec)`,
         parentRootToken,
       );
+      changed = true;
     }
     if (!this.specsFolderToken) {
       this.specsFolderToken = await this.createDriveFolder("specs", this.rootFolderToken);
+      changed = true;
     }
     if (!this.changesFolderToken) {
       this.changesFolderToken = await this.createDriveFolder("changes", this.rootFolderToken);
+      changed = true;
     }
     if (!this.archiveFolderToken) {
       this.archiveFolderToken = await this.createDriveFolder("archive", this.changesFolderToken);
+      changed = true;
+    }
+    if (changed) {
+      this.emitSnapshotChanged();
     }
     return {
       rootFolderToken: this.rootFolderToken,
@@ -288,6 +307,7 @@ export class SpecCloudDocsMirror {
     const { changesFolderToken } = await this.ensureBaseFolders();
     const token = await this.createDriveFolder(safeSlug, changesFolderToken);
     this.changeFolders.set(safeSlug, token);
+    this.emitSnapshotChanged();
     return token;
   }
 
@@ -383,6 +403,7 @@ export class SpecCloudDocsMirror {
       markdown,
     });
     this.documents.set(docKey, documentId);
+    this.emitSnapshotChanged();
 
     return {
       docKey,
@@ -446,6 +467,7 @@ export class SpecCloudDocsMirror {
       }
     }
 
+    this.emitSnapshotChanged();
     return {
       updatedDocIds,
       ...(activeChangeFolderToken ? { archivedFolderToken: activeChangeFolderToken } : {}),
@@ -454,6 +476,37 @@ export class SpecCloudDocsMirror {
   }
 
   private async createDriveFolder(name: string, parentFolderToken: string): Promise<string> {
+    const driveListFn = (
+      this.client.drive?.file as
+        | {
+            list?: (payload: {
+              params?: { folder_token?: string; page_size?: number };
+            }) => Promise<{
+              code?: number;
+              data?: {
+                files?: Array<{ name?: string; token?: string; type?: string }>;
+              };
+            }>;
+          }
+        | undefined
+    )?.list;
+    if (parentFolderToken && typeof driveListFn === "function") {
+      try {
+        const listed = await driveListFn({
+          params: { folder_token: parentFolderToken, page_size: 200 },
+        });
+        if (listed.code === undefined || listed.code === 0) {
+          const found = (listed.data?.files ?? []).find(
+            (f) => f.type === "folder" && f.name === name && typeof f.token === "string" && f.token.trim().length > 0,
+          );
+          if (found?.token) {
+            return found.token.trim();
+          }
+        }
+      } catch {
+        // Fall through to createFolder if Drive list is unsupported or unpermitted.
+      }
+    }
     const res = await this.client.drive.file.createFolder({
       data: {
         name,

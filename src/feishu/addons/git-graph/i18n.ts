@@ -322,7 +322,7 @@ const ZH_STAGE_BY_RAW_LABEL: Record<string, string> = {
 
 const ZH_STAGE_BY_ENUM: Record<GitGraphWorkflowStage, string> = {
   initializing: '初始化',
-  intake: '初始化',
+  intake: '需求对齐',
   plan_review: '方案待审',
   coding: '编码实现',
   verifying: '独立验证',
