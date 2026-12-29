@@ -1,6 +1,6 @@
 ## Why
 
-`StreamingReplyCard` currently hard-truncates `Subagent` task prompts at 360 characters, renders coalesced `Subagent` steps as an expanded multi-line Markdown dump rather than a 1-line collapsed row, folds active `running` `Subagent` steps before older completed `Orchestrator` blocks, and enforces only Feishu's 200-tag limit while ignoring Feishu's `30 KB` serialized card payload limit (`200860`). Additionally, teams using non-developer or demo groups need a symmetric `workflow.showActivity` toggle (default `true`, exposed on `ConfigCard`) to hide `Thinking` and `Tool` activity behind a clean animated spinning waiting bar while preserving conversational replies and `Subagent` dialogue, and `workflow.web.provider` duplicates `SPECOVO_HOME/web-search.json` provider routing.
+`StreamingReplyCard` currently hard-truncates `Subagent` task prompts at 360 characters and `Subagent` completion previews at 240 characters, renders coalesced `Subagent` steps as an expanded multi-line Markdown dump rather than a 1-line collapsed row, folds active `running` `Subagent` steps before older completed `Orchestrator` blocks, and enforces only Feishu's 200-tag limit while ignoring Feishu's `30 KB` serialized card payload limit (`200860`). Additionally, teams using non-developer or demo groups need a symmetric `workflow.showActivity` toggle (default `true`, exposed on `ConfigCard`) to hide `Thinking` and `Tool` activity behind a clean animated spinning waiting bar while preserving conversational replies and `Subagent` dialogue, `workflow.web.provider` duplicates `SPECOVO_HOME/web-search.json` provider routing, and resolved (`Approved` / `Closed` / `Superseded`) TextFold Approval Cards currently discard interactive TextFold item folding and inline verification screenshots into a flat `Reviewed Items (N)` dump while falling back to raw `ou_...` IDs when `resolveMemberName` is unwired in `workflow-bridge.ts`.
 
 ## Affected Capabilities
 
@@ -8,6 +8,7 @@
 - `agents/orchestrator-and-subagents.md`
 - `feishu/cardkit-control-panels.md`
 - `feishu/bot-and-thread-cards.md`
+- `feishu/review-docs-and-approvals.md`
 
 ## Out of Scope
 
@@ -23,6 +24,7 @@
    - `agents/orchestrator-and-subagents.md`: Note `pi-web-access` uses `SPECOVO_HOME/web-search.json` directly for search provider selection while `workflow.web.enabled` controls per-project availability.
    - `feishu/bot-and-thread-cards.md`: Update `StreamingReplyCard` summary to note untruncated `Subagent` prompts, reusable 1-line collapsed `Earlier steps (N)` `collapsible_panel`s, dual `<= 185`-tag & `<= 27 KB` JSON payload coalescing (folding completed root steps before active `running` `Subagent` steps), and `workflow.showActivity: false` animated spinning waiting-bar mode.
    - `feishu/cardkit-control-panels.md`: Note `Agent Activity` (`workflow.showActivity`) selector on `Global` and `Project Config Cards`.
+   - `feishu/review-docs-and-approvals.md`: Note that `Approved` / `Closed` / `Superseded` Approval Cards preserve interactive TextFold `Points`/`Brief`/`Full` folding, per-item `.local-open` unfold, and inline verification screenshots (with resolved bound-group member display names on `Approved by <Name>`).
 
 ### `spec/CONSTITUTION.md`
 
