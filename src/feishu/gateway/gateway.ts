@@ -207,6 +207,10 @@ export class GlobalFeishuGateway {
           appSecret,
           domain: resolveLarkDomain(domain),
           loggerLevel: Lark.LoggerLevel.warn,
+          handshakeTimeoutMs: 15_000,
+          wsConfig: {
+            pingTimeout: 15,
+          },
         }));
 
     this.createEventDispatcherFactory =

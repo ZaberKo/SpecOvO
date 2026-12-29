@@ -221,6 +221,11 @@ export function createDaemonWorkflowHandlers(
       store: ctx.store,
       getClient,
       getBotName: () => ctx.gateway.getBotName?.(),
+      onBackgroundError: (projectId, error) => {
+        ctx.logger.warn(
+          `Background Project Config dispatch failed for "${projectId}": ${describeError(error)}`,
+        );
+      },
       onOpenProjectConfig: async (projectId, chatId, operatorId, replyToMessageId) => {
         const project = ctx.store.getProject(projectId);
         if (operatorId && chatId && project && chatId !== project.chatId) {

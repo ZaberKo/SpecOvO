@@ -422,6 +422,14 @@ export class SpecovoDaemon {
         await handler.call(this.handlers, turn, this.context);
       },
       onCardAction: async (projectId, event) => {
+        const actionName =
+          typeof event.action?.value?.action === 'string'
+            ? event.action.value.action
+            : event.action?.tag ?? 'unknown';
+        const sender = event.operator?.open_id ?? 'unknown';
+        this.logger.info(
+          `Inbound Feishu card action (action=${actionName}, project=${projectId || 'global'}, sender=${sender})`,
+        );
         const handler = this.handlers.onCardAction;
         if (!handler || !this.context) {
           return {

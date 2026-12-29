@@ -2201,7 +2201,7 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     });
     expect(memberOpenRes.toast).toEqual({
       type: "info",
-      content: "Opened Project Config Card (only visible to you).",
+      content: "Sent Project Config Card to bottom of chat (only visible to you).",
     });
     expect(openConfigCalls).toEqual([
       {
@@ -3335,5 +3335,91 @@ describe("Native CardKit 2.0 Control Panels (Config Cards & Project Changes Dash
     expect(saveTrueResp.toast?.type).toBe("success");
     expect(store.readProjectOverrideConfig("demo-app")?.workflow?.showActivity).toBeUndefined();
     expect(store.resolveEffectiveConfig("demo-app").workflow.showActivity).toBe(true);
+  });
+
+  it("bounds dash.open_config callback within Feishu's 3s deadline and surfaces fast failures cleanly", async () => {
+    const { store } = makeSeededStore("cfg-open-budget");
+    const mock = createPanelMockClient();
+    const backgroundErrors: Array<{ projectId: string; message: string }> = [];
+
+    let releaseSlowOpen: (() => void) | undefined;
+    let rejectSlowOpen: ((reason: unknown) => void) | undefined;
+    let mode: "slow-ok" | "slow-fail" | "fast-fail" = "slow-ok";
+
+    const dashboard = new ProjectDashboardController({
+      store,
+      getClient: () => mock.client,
+      enableBoardDocSync: false,
+      openConfigCallbackBudgetMs: 40,
+      onBackgroundError: (projectId, error) => {
+        backgroundErrors.push({
+          projectId,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      },
+      onOpenProjectConfig: async () => {
+        if (mode === "fast-fail") {
+          throw new Error("ephemeral/v1/send failed at /home/secret/path");
+        }
+        await new Promise<void>((resolve, reject) => {
+          releaseSlowOpen = resolve;
+          rejectSlowOpen = reject;
+        });
+      },
+    });
+
+    // 1. Slow delivery (> 40ms budget) acks promptly with bottom-of-chat toast before promise settles
+    const t0 = Date.now();
+    const slowResp = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+        },
+      },
+    });
+    expect(Date.now() - t0).toBeLessThan(500);
+    expect(slowResp.toast?.type).toBe("info");
+    expect(slowResp.toast?.content).toContain("bottom of chat (only visible to you)");
+    releaseSlowOpen?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(backgroundErrors).toHaveLength(0);
+
+    // 2. Slow background failure after budget logs via onBackgroundError without unhandled rejection
+    mode = "slow-fail";
+    const slowFailResp = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+        },
+      },
+    });
+    expect(slowFailResp.toast?.type).toBe("info");
+    rejectSlowOpen?.(new Error("late network timeout"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(backgroundErrors).toEqual([
+      { projectId: "demo-app", message: "late network timeout" },
+    ]);
+
+    // 3. Fast failure (< 40ms budget) returns sanitized error toast without leaking host paths
+    mode = "fast-fail";
+    const fastFailResp = await dashboard.handleCardAction({
+      operator: { open_id: "ou_maint_a" },
+      context: { open_chat_id: "oc_demo_chat" },
+      action: {
+        value: {
+          projectId: "demo-app",
+          action: DASHBOARD_CARD_ACTIONS.OPEN_CONFIG,
+        },
+      },
+    });
+    expect(fastFailResp.toast?.type).toBe("error");
+    expect(fastFailResp.toast?.content).toContain("Failed to open Project Config");
+    expect(fastFailResp.toast?.content).not.toContain("/home/secret/path");
   });
 });

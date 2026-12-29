@@ -32,6 +32,8 @@ import {
   type DashboardTab,
 } from "./view.js";
 
+export const DEFAULT_OPEN_CONFIG_CALLBACK_BUDGET_MS = 1_500;
+
 export interface ProjectDashboardControllerOptions {
   readonly store: SpecovoStore;
   readonly getClient: (projectId?: string) => FeishuSdkClient;
@@ -41,6 +43,9 @@ export interface ProjectDashboardControllerOptions {
   readonly boardDocSync?: ProjectBoardDocSynchronizer;
   /** Set `false` to skip automatic Project Board Cloud Doc & `chat_tab` syncing. Default: `true`. */
   readonly enableBoardDocSync?: boolean;
+  /** Soft callback budget (ms) for `dash.open_config` before returning inside Feishu's 3s deadline. Default: `1500`. */
+  readonly openConfigCallbackBudgetMs?: number;
+  readonly onBackgroundError?: (projectId: string, error: unknown) => void;
   readonly onOpenProjectConfig?: (
     projectId: string,
     chatId?: string,
@@ -80,6 +85,8 @@ export class ProjectDashboardController {
   private readonly getBotName?: () => string | undefined;
   private readonly nowFn: () => number;
   private readonly boardDocSync?: ProjectBoardDocSynchronizer;
+  private readonly openConfigCallbackBudgetMs: number;
+  private readonly onBackgroundError?: ProjectDashboardControllerOptions["onBackgroundError"];
   private readonly onOpenProjectConfig?: ProjectDashboardControllerOptions["onOpenProjectConfig"];
   private readonly onSendApprovalCard?: ProjectDashboardControllerOptions["onSendApprovalCard"];
   private readonly onAbandonTask?: ProjectDashboardControllerOptions["onAbandonTask"];
@@ -110,6 +117,11 @@ export class ProjectDashboardController {
             nowIso: () => new Date(this.nowFn()).toISOString(),
             memberNameCache: this.memberNameCache,
           }));
+    this.openConfigCallbackBudgetMs = Math.max(
+      1,
+      options.openConfigCallbackBudgetMs ?? DEFAULT_OPEN_CONFIG_CALLBACK_BUDGET_MS,
+    );
+    this.onBackgroundError = options.onBackgroundError;
     this.onOpenProjectConfig = options.onOpenProjectConfig;
     this.onSendApprovalCard = options.onSendApprovalCard;
     this.onAbandonTask = options.onAbandonTask;
@@ -377,15 +389,57 @@ export class ProjectDashboardController {
     }
     const sourceChatId = event.context?.open_chat_id?.trim() || project.chatId;
     const isDmContext = sourceChatId !== project.chatId;
-    await this.onOpenProjectConfig(project.name, sourceChatId, operatorId, undefined);
-    return {
+    const successToast: FeishuCardActionResponse = {
       toast: {
         type: "info",
         content: isDmContext
           ? "Sent Project Config Card to your DM."
-          : "Opened Project Config Card (only visible to you).",
+          : "Sent Project Config Card to bottom of chat (only visible to you).",
       },
     };
+
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const openOutcomePromise = Promise.resolve()
+      .then(() =>
+        this.onOpenProjectConfig!(project.name, sourceChatId, operatorId, undefined),
+      )
+      .then(
+        () => ({ kind: "ok" as const }),
+        (error: unknown) => {
+          if (timedOut) {
+            this.onBackgroundError?.(project.name, error);
+          }
+          return { kind: "error" as const, error };
+        },
+      );
+
+    try {
+      const budgetOutcome = await Promise.race([
+        openOutcomePromise,
+        new Promise<{ readonly kind: "timeout" }>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            resolve({ kind: "timeout" });
+          }, this.openConfigCallbackBudgetMs);
+          timer.unref?.();
+        }),
+      ]);
+
+      if (budgetOutcome.kind === "error") {
+        return {
+          toast: {
+            type: "error",
+            content: `Failed to open Project Config: ${sanitizeFeishuErrorMessage(budgetOutcome.error)}`,
+          },
+        };
+      }
+      return successToast;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private async handleLegacySendApprovalAction(

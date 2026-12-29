@@ -553,7 +553,7 @@ export class CloseoutLifecycleManager {
       `[System Retry Triggered for workflow \`${slug}\`]`,
       ...(cleanGuidance ? [`Guidance: ${cleanGuidance}`] : []),
       nextStage === 'merging'
-        ? 'Complete spec-sync, merge onto the target branch cleanly, and call `specovo-bot finish` once verified.'
+        ? 'Complete spec-sync and commit it on the worktree branch first, then ask the user in-thread for explicit confirmation before merging onto the target branch and calling `specovo-bot finish` (unless thread instructions or MEMORY.md already requested immediate merge).'
         : nextStage === 'coding'
           ? 'Resume implementation/verification in the existing worktree and submit the acceptance approval card when ready.'
           : 'Resume planning in the existing worktree and submit the plan approval card when ready.',
