@@ -23,6 +23,7 @@ import type {
 import {
   assertValidCardV2Schema,
   countCardKitTagNodes,
+  escapeCardMarkdownOutsideCode,
   escapeCardMarkdownText,
   neutralizeNonFeishuMarkdownImages,
 } from "../schema-guard.js";
@@ -138,13 +139,14 @@ function buildTraceCollapsiblePanel(params: {
   readonly borderColor?: string;
   readonly cornerRadius?: string;
   readonly headerBackgroundColor?: string;
+  readonly padding?: string;
   readonly elements: CardKitV2NonFormElement[];
 }): CardKitV2CollapsiblePanel {
   return {
     tag: "collapsible_panel",
     element_id: params.panelElementId,
     expanded: params.expanded,
-    padding: "8px 12px",
+    padding: params.padding ?? "8px 12px",
     vertical_spacing: "small",
     border: {
       color: params.borderColor ?? "grey",
@@ -199,8 +201,8 @@ function formatSubagentHeader(block: StreamingSubagentBlock): {
   if (block.status === "done") {
     return {
       title: `✓ ${subLabel} · ${titleDesc}${durSuffix}`,
-      borderColor: "indigo",
-      headerBackgroundColor: "indigo-50",
+      borderColor: "grey",
+      headerBackgroundColor: "grey",
     };
   }
   if (block.status === "interrupted") {
@@ -319,6 +321,7 @@ function buildEarlierStepsPanel(params: {
     panelElementId: params.panelElementId,
     title: `Earlier steps (${params.steps.length})`,
     expanded: false,
+    padding: "4px 10px",
     elements: [
       {
         tag: "markdown",
@@ -526,6 +529,32 @@ function escapeCompactPlainText(raw: string): string {
   return escapeCardMarkdownText(raw.replace(/`/g, "'"));
 }
 
+function compactActionFilePath(raw: string, maxChars = 32): string {
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  if (trimmed.length <= maxChars || !trimmed.includes("/")) {
+    return trimmed;
+  }
+  const rangeMatch = /^(.*?)(:\d+(?:-\d+|\+)?)$/.exec(trimmed);
+  const pathPart = rangeMatch ? rangeMatch[1]! : trimmed;
+  const rangeSuffix = rangeMatch ? rangeMatch[2]! : "";
+  const parts = pathPart.split("/").filter(Boolean);
+  if (parts.length <= 2) {
+    return trimmed;
+  }
+  const budget = Math.max(16, maxChars - rangeSuffix.length);
+  const first = parts[0]!;
+  const lastTwo = `${parts[parts.length - 2]!}/${parts[parts.length - 1]!}`;
+  const candidateTwo = `${first}/…/${lastTwo}`;
+  if (candidateTwo.length <= budget) {
+    return `${candidateTwo}${rangeSuffix}`;
+  }
+  const lastOne = parts[parts.length - 1]!;
+  const candidateOne = `${first}/…/${lastOne}`;
+  if (candidateOne.length <= budget) {
+    return `${candidateOne}${rangeSuffix}`;
+  }
+  return `…/${lastOne}${rangeSuffix}`;
+}
 function sanitizeCompactPlainArg(raw: string, maxChars = 52): string {
   const singleLine = raw.replace(/\s+/g, " ").replace(/`/g, "'").trim();
   return escapeCompactPlainText(clipSingleLine(singleLine, maxChars));
@@ -923,21 +952,24 @@ function formatCompactToolPhrase(
   }
 
   if (cleanToolName === "read") {
-    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    const compactPath = rawArg ? compactActionFilePath(rawArg, 32) : "";
+    const target = compactPath ? ` ${sanitizeCompactPlainArg(compactPath, 44)}` : "";
     return mode === "active"
       ? withActiveEllipsis(`Reading${target}`)
       : `Read${target}`;
   }
 
   if (cleanToolName === "edit") {
-    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    const compactPath = rawArg ? compactActionFilePath(rawArg, 32) : "";
+    const target = compactPath ? ` ${sanitizeCompactPlainArg(compactPath, 44)}` : "";
     return mode === "active"
       ? withActiveEllipsis(`Editing${target}`)
       : `Edit${target}`;
   }
 
   if (cleanToolName === "write") {
-    const target = rawArg ? ` ${sanitizeCompactPlainArg(rawArg, 52)}` : "";
+    const compactPath = rawArg ? compactActionFilePath(rawArg, 32) : "";
+    const target = compactPath ? ` ${sanitizeCompactPlainArg(compactPath, 44)}` : "";
     return mode === "active"
       ? withActiveEllipsis(`Writing${target}`)
       : `Write${target}`;
@@ -997,9 +1029,9 @@ function formatCompactStepMarkdown(
     return `<font color='grey'>${phrase}</font>`;
   }
   if (step.status === "error") {
-    return `<font color='red'>✗ ${phrase}</font>`;
+    return `<font color='red'>\u2007✗\u2003${phrase}</font>`;
   }
-  return `<font color='grey'>✓ ${phrase}</font>`;
+  return `<font color='grey'>\u2007✓\u2003${phrase}</font>`;
 }
 
 /**
@@ -1195,26 +1227,52 @@ function renderSubagentBlock(
   const style = formatSubagentHeader(block);
 
   const innerElements: CardKitV2NonFormElement[] = [];
-  let hasPromptElement = false;
 
   if (block.prompt?.trim()) {
+    const rawPrompt = block.prompt.trim();
+    const followUpMatches = rawPrompt.match(/↳ Follow-up:/g);
+    const followUpCount = followUpMatches ? followUpMatches.length : 0;
+    const taskTitle =
+      followUpCount > 0
+        ? `Task prompt · +${followUpCount} ${followUpCount === 1 ? "follow-up" : "follow-ups"}`
+        : "Task prompt";
     const promptContent = formatBoundedCardField(
-      block.prompt.trim(),
+      rawPrompt,
       tuning.maxFieldUtf8Bytes,
-      (text) => neutralizeNonFeishuMarkdownImages(escapeCardMarkdownText(text)),
+      (text) =>
+        neutralizeNonFeishuMarkdownImages(escapeCardMarkdownOutsideCode(text)),
     );
-    innerElements.push({
-      tag: "markdown",
-      element_id: claimUniqueId(
-        alloc,
-        `sa_p_${saSuffix}`,
-        "sa_p",
-        () => alloc.subagentCounter++,
-      ),
-      text_size: "notation",
-      content: promptContent,
-    });
-    hasPromptElement = true;
+    const taskPanelId = claimUniqueId(
+      alloc,
+      `sa_tsk_${saSuffix}`,
+      "sa_tsk",
+      () => alloc.subagentCounter++,
+    );
+    const taskMdId = claimUniqueId(
+      alloc,
+      `sa_p_${saSuffix}`,
+      "sa_p",
+      () => alloc.subagentCounter++,
+    );
+    innerElements.push(
+      buildTraceCollapsiblePanel({
+        panelElementId: taskPanelId,
+        title: taskTitle,
+        expanded: false,
+        borderColor: "grey",
+        cornerRadius: "6px",
+        headerBackgroundColor: "grey",
+        padding: "4px 10px",
+        elements: [
+          {
+            tag: "markdown",
+            element_id: taskMdId,
+            text_size: "notation",
+            content: promptContent || " ",
+          },
+        ],
+      }),
+    );
   }
 
   let hasMiddleActivityElements = false;
@@ -1288,6 +1346,7 @@ function renderSubagentBlock(
             borderColor: "grey",
             cornerRadius: "6px",
             headerBackgroundColor: "grey",
+            padding: "4px 10px",
             elements: [
               {
                 tag: "markdown",
@@ -1330,6 +1389,7 @@ function renderSubagentBlock(
           borderColor: child.status === "error" ? "red" : "grey",
           cornerRadius: "6px",
           headerBackgroundColor: "grey",
+          padding: "4px 10px",
           elements: [
             {
               tag: "markdown",
@@ -1343,9 +1403,6 @@ function renderSubagentBlock(
       hasMiddleActivityElements = true;
     }
   } else if (isStreamingPhase && block.status === "running") {
-    if (hasPromptElement) {
-      innerElements.push({ tag: "hr" });
-    }
     const histId = claimUniqueId(
       alloc,
       `sa_wh_${saSuffix}`,
@@ -1393,7 +1450,7 @@ function renderSubagentBlock(
   if (block.summary?.trim()) {
     const cleanedSummary = stripRawDiffWalls(block.summary.trim());
     if (cleanedSummary) {
-      if (hasPromptElement && !hasMiddleActivityElements) {
+      if (hasMiddleActivityElements) {
         innerElements.push({
           tag: "hr",
           element_id: claimUniqueId(
@@ -1404,9 +1461,14 @@ function renderSubagentBlock(
           ),
         });
       }
+      const summaryHeading = "<font color='grey'>Result</font>\n";
+      const summaryBudget =
+        tuning.maxFieldUtf8Bytes !== undefined
+          ? Math.max(128, tuning.maxFieldUtf8Bytes - Buffer.byteLength(summaryHeading, "utf8"))
+          : undefined;
       const summaryBody = formatBoundedCardField(
         cleanedSummary,
-        tuning.maxFieldUtf8Bytes,
+        summaryBudget,
         neutralizeNonFeishuMarkdownImages,
       );
       innerElements.push({
@@ -1418,7 +1480,7 @@ function renderSubagentBlock(
           () => alloc.subagentCounter++,
         ),
         text_size: "notation",
-        content: summaryBody,
+        content: `${summaryHeading}${summaryBody}`,
       });
     }
   }

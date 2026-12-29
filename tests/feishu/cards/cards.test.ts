@@ -1476,13 +1476,16 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       const childPanels = runningSubPanel.elements.filter(
         (el) => el.tag === "collapsible_panel",
       ) as CardKitV2CollapsiblePanel[];
-      expect(childPanels).toHaveLength(2);
-      expect(childPanels[0]!.element_id).toMatch(/^sa_thk_/);
+      expect(childPanels).toHaveLength(3);
+      expect(childPanels[0]!.element_id).toMatch(/^sa_tsk_/);
       expect(childPanels[0]!.expanded).toBe(false);
-      expect(childPanels[0]!.header.title.content).toBe("Thought · 310ms");
-      expect(childPanels[1]!.element_id).toMatch(/^sa_tl_/);
-      expect(childPanels[1]!.expanded).toBe(true);
-      expect(childPanels[1]!.header.title.content).toContain("herdr --session specovo");
+      expect(childPanels[0]!.header.title.content).toBe("Task prompt");
+      expect(childPanels[1]!.element_id).toMatch(/^sa_thk_/);
+      expect(childPanels[1]!.expanded).toBe(false);
+      expect(childPanels[1]!.header.title.content).toBe("Thought · 310ms");
+      expect(childPanels[2]!.element_id).toMatch(/^sa_tl_/);
+      expect(childPanels[2]!.expanded).toBe(true);
+      expect(childPanels[2]!.header.title.content).toContain("herdr --session specovo");
 
       // Running card includes `[ Stop ]` button (`str_stop_btn`) with STREAMING_CARD_ACTIONS.STOP
       const runningJson = JSON.stringify(runningCard);
@@ -1564,10 +1567,11 @@ describe("Task 3.2: Feishu CardKit JSON 2.0 Builders, Schema Guards & State Cont
       expect(finalSubPanels[0]!.header.title.content).toBe(
         "✓ Subagent a3f9k2 · Run Coder in Herdr · 1m 18s",
       );
-      // Upward `send_message` is inside first subagent's children (3 child panels: Thought + bash + send_message)
+      // Upward `send_message` is inside first subagent's children (4 child panels: Task prompt + Thought + bash + send_message)
       expect(
         finalSubPanels[0]!.elements.filter((el) => el.tag === "collapsible_panel"),
-      ).toHaveLength(3);
+      ).toHaveLength(4);
+      expect(finalSubPanels[0]!.border?.color).toBe("grey");
       expect(JSON.stringify(finalSubPanels[0]!)).toContain("send_message → Orchestrator");
       expect(finalSubPanels[1]!.expanded).toBe(false);
       expect(finalSubPanels[1]!.header.title.content).toContain("✓ Subagent a3f9k2 ·");

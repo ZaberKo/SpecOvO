@@ -832,9 +832,10 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
           el.header.title.content.startsWith("Earlier steps"),
       ),
     ).toBe(false);
+    // 1 collapsed `Task prompt` panel + 21 un-folded child step panels = 22 panels
     expect(
       saPanelLevel2.elements.filter((el) => el.tag === "collapsible_panel"),
-    ).toHaveLength(21);
+    ).toHaveLength(22);
 
     // 3. Level 3: When the running Subagent itself has 48 child steps, its older children fold into
     // the exact same reusable 1-line collapsed `collapsible_panel` (`Earlier steps (N)`, `expanded: false`)!
@@ -1072,11 +1073,11 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(duringFifthJson).not.toContain("earlier step");
     expect(duringFifthJson).not.toContain("str_wait_ear");
     expect(duringFifthJson).not.toContain("✓ Thought");
-    expect(duringFifthJson).toContain("✓ Switch stage → Apply");
+    expect(duringFifthJson).toContain("\u2007✓\u2003Switch stage → Apply");
     expect(duringFifthJson).not.toContain("--note");
     expect(duringFifthJson).not.toContain("cd .");
-    expect(duringFifthJson).toContain("✓ Read spec/OVERVIEW.md:1-40");
-    expect(duringFifthJson).toContain("✓ Check Subagents");
+    expect(duringFifthJson).toContain("\u2007✓\u2003Read spec/OVERVIEW.md:1-40");
+    expect(duringFifthJson).toContain("\u2007✓\u2003Check Subagents");
     expect(duringFifthJson).toContain("Searching");
     expect(duringFifthJson).toContain("feishu cardkit 2.0");
     // Zero inline-code backticks anywhere in compact progress rows
@@ -1199,7 +1200,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(liveDuringSubagentJson).not.toContain("正在核查焦点恢复与抽屉互斥");
     expect(liveDuringSubagentJson).not.toContain("earlier step");
     expect(liveDuringSubagentJson).not.toContain("✓ Thought");
-    expect(liveDuringSubagentJson).toContain("✓ Read src/search-3.ts");
+    expect(liveDuringSubagentJson).toContain("\u2007✓\u2003Read src/search-3.ts");
+    expect(liveDuringSubagentJson).toContain('"element_id":"sa_tsk_0"');
+    expect(liveDuringSubagentJson).toContain("Task prompt");
     expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
 
     await session.handleTurnEvent({
@@ -1302,9 +1305,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const afterHerdrWaitJson = JSON.stringify(
       mock.updatedCards.get(started.cardId)?.at(-1),
     );
-    expect(afterHerdrWaitJson).toContain("✓ Dispatch to Coder");
-    expect(afterHerdrWaitJson).toContain("✓ Open Reviewer tab");
-    expect(afterHerdrWaitJson).toContain("✓ Reviewer turn completed");
+    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Dispatch to Coder");
+    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Open Reviewer tab");
+    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Reviewer turn completed");
 
     const longShellCmd =
       "pnpm exec vitest run tests/feishu/cards/streaming-card.test.ts tests/feishu/cards/cards.test.ts --reporter=verbose";
@@ -1333,10 +1336,10 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       mock.updatedCards.get(started.cardId)?.at(-1),
     );
     // Rolling 3-history window: `Dispatch to Coder` rolled off once 4th step (`✗ Run ...`) finished, leaving `Open Reviewer tab`, `Reviewer turn completed`, and red `✗ Run ...`!
-    expect(afterSubagentToolsJson).not.toContain("✓ Dispatch to Coder");
-    expect(afterSubagentToolsJson).toContain("✓ Open Reviewer tab");
-    expect(afterSubagentToolsJson).toContain("✓ Reviewer turn completed");
-    expect(afterSubagentToolsJson).toContain("<font color='red'>✗ Run pnpm exec vitest run");
+    expect(afterSubagentToolsJson).not.toContain("\u2007✓\u2003Dispatch to Coder");
+    expect(afterSubagentToolsJson).toContain("\u2007✓\u2003Open Reviewer tab");
+    expect(afterSubagentToolsJson).toContain("\u2007✓\u2003Reviewer turn completed");
+    expect(afterSubagentToolsJson).toContain("<font color='red'>\u2007✗\u2003Run pnpm exec vitest run");
     // Inside `k9m2xp`, 8 child concrete actions completed (3 visible + 5 rolled off) -> right-aligned `+5 earlier` (`sa_we_0`) appears!
     expect(afterSubagentToolsJson).toContain('"element_id":"sa_we_0"');
     expect(afterSubagentToolsJson).toContain("+5 earlier");
@@ -1386,9 +1389,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       text: "",
     });
     const vocabJson = JSON.stringify(vocabCheckCard);
-    expect(vocabJson).toContain("✓ Start workflow refine-layout");
-    expect(vocabJson).toContain("✓ Read Feishu doc");
-    expect(vocabJson).toContain("✓ Finish workflow (keep branch)");
+    expect(vocabJson).toContain("\u2007✓\u2003Start workflow refine-layout");
+    expect(vocabJson).toContain("\u2007✓\u2003Read Feishu doc");
+    expect(vocabJson).toContain("\u2007✓\u2003Finish workflow (keep branch)");
     expect(vocabJson).toContain("Sending approval card…");
     // Verify quoted flag arguments, quoted >=22-char slugs, `herdr tab close` / `workspace list`, chained `tab close reviewer-r1` + `agent prompt CODER`, and clean fallback `Run <cmd>` quote preservation!
     const quoteEdgeCases: ReadonlyArray<readonly [string, string]> = [
@@ -1467,7 +1470,7 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
         text: "",
       });
       const histContent = (probeCard.body.elements[0] as { content?: string })?.content ?? "";
-      expect(histContent).toContain(expectedLabel);
+      expect(histContent).toContain(expectedLabel.replace(/^✓ /, "\u2007✓\u2003"));
       expect(histContent).not.toContain("`");
       expect(histContent).not.toContain('…"');
       expect(histContent).not.toContain("…'");
@@ -1548,9 +1551,15 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const completedSa = completedCard.body.elements[1] as CardKitV2CollapsiblePanel;
     expect(completedSa.tag).toBe("collapsible_panel");
     expect(completedSa.expanded).toBe(false);
+    expect(completedSa.border?.color).toBe("grey");
     expect(completedSa.header.title.content).toContain("✓ Subagent k9m2xp · 检查全文检索实现");
-    // Prompt and summary inside collapsed Subagent are separated by an `hr` divider
-    expect(completedSa.elements.map((el) => el.tag)).toEqual(["markdown", "hr", "markdown"]);
+    // Collapsed `Task prompt` panel + `<font color='grey'>Result</font>` markdown inside completed Subagent
+    expect(completedSa.elements.map((el) => el.tag)).toEqual(["collapsible_panel", "markdown"]);
+    expect((completedSa.elements[0] as CardKitV2CollapsiblePanel).expanded).toBe(false);
+    expect((completedSa.elements[0] as CardKitV2CollapsiblePanel).header.title.content).toBe(
+      "Task prompt",
+    );
+    expect(JSON.stringify(completedSa.elements[1])).toContain("<font color='grey'>Result</font>");
     expect(completedCard.body.elements[2]?.tag).toBe("markdown");
 
     // Pure Q&A turn without Subagents under showActivity: false finishes with strictly 1 clean markdown element
