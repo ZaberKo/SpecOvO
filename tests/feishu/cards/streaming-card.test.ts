@@ -1415,6 +1415,28 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
         ].join("\n"),
         "✓ Dispatch to Coder",
       ],
+      // Opaque Herdr `<reviewerTabId>` (`"w1:t2"`) on `tab close` -> `Close Reviewer tab`
+      ['herdr --session "$HERDR_SESSION" tab close "w1:t2"', "✓ Close Reviewer tab"],
+      // Opaque Herdr `<reviewerPaneId>` (`"w1:p2"`) with `spec-verify` / `reviewer-report-r1.md` inside heredoc + >320-char `agent start` chain -> `Dispatch to Reviewer`
+      [
+        [
+          'herdr --session "$HERDR_SESSION" agent start "${SPECOVO_HERDR_REVIEWER_PREFIX}1" --kind codex --pane "w1:p2" -- --no-alt-screen -C "." --add-dir "$SPECOVO_ARTIFACTS_DIR" --add-dir "$SPECOVO_SKILLS_DIR" --sandbox workspace-write --ask-for-approval never --config \'model_reasoning_effort="high"\'',
+          "PROMPT=$(cat <<'EOF'",
+          "Execute $SPECOVO_SKILLS_DIR/spec-verify/SKILL.md and save $SPECOVO_ARTIFACTS_DIR/swipe/reviewer-report-r1.md",
+          "EOF",
+          ")",
+          'herdr --session "$HERDR_SESSION" agent prompt "w1:p2" "$PROMPT" --wait --timeout 300000',
+        ].join("\n"),
+        "✓ Dispatch to Reviewer",
+      ],
+      // Long `--note` preceding positional stage (`> 320` chars) -> `Switch stage → Apply`
+      [
+        `specovo-bot stage --note "${"实现并验证滑动翻页与手机文件夹打开适配细节说明".repeat(16)}" apply`,
+        "✓ Switch stage → Apply",
+      ],
+      // Numeric `-m 1` on `git revert` is NOT stripped while backticks in `rg` are sanitized to single quotes
+      ["git revert -m 1 abc1234", "✓ Run git revert -m 1 abc1234"],
+      ["rg '`str_act_hr` divider' src/", "✓ Run rg ''str_act_hr' divider' src/"],
     ];
     for (const [cmd, expectedLabel] of quoteEdgeCases) {
       const formatted = formatToolBlock({
@@ -1439,9 +1461,44 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       });
       const histContent = (probeCard.body.elements[0] as { content?: string })?.content ?? "";
       expect(histContent).toContain(expectedLabel);
+      expect(histContent).not.toContain("`");
       expect(histContent).not.toContain('…"');
       expect(histContent).not.toContain("…'");
     }
+
+    // Two consecutive backtick-bearing `web_search` queries clipped at 48 chars MUST sanitize backticks so `<font>` tags never break
+    const oddBacktickCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: false,
+      blocks: [
+        {
+          id: "tl_bt1",
+          kind: "tool",
+          toolCallId: "bt1",
+          toolName: "web_search",
+          status: "done",
+          ...formatToolBlock({
+            toolName: "web_search",
+            arguments: { query: "feishu cardkit 2.0element `streaming_mode_timeout_error` retry" },
+            status: "done",
+          }),
+        },
+        {
+          id: "tl_bt2",
+          kind: "tool",
+          toolCallId: "bt2",
+          toolName: "web_search",
+          status: "done",
+          ...formatToolBlock({
+            toolName: "web_search",
+            arguments: { query: "feishu cardkit 2.0element `card_update_sequence` retry" },
+            status: "done",
+          }),
+        },
+      ],
+      text: "",
+    });
+    expect(JSON.stringify(oddBacktickCard)).not.toContain("`");
 
     // Subagent finishes and Orchestrator completes final reply -> ALL rolling tickers vanish cleanly!
     await session.handleTurnEvent({

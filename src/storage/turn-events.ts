@@ -593,11 +593,17 @@ export function formatToolBlock(params: {
       }
     }
     const strippedCompactCmd = stripShellHeredocsAndContinuations(normalizedCmd);
+    const hasReviewerHeredocContext =
+      /spec-verify|reviewer-report-r/i.test(normalizedCmd) &&
+      !/reviewer/i.test(strippedCompactCmd);
+    const compactSource = strippedCompactCmd
+      ? `${clipSingleLine(strippedCompactCmd, 2000)}${hasReviewerHeredocContext ? '\n# __specovo_reviewer__' : ''}`
+      : clipSingleLine(cmdHeader, 200);
     return {
       title,
       detailMarkdown: parts.join('\n\n') || ' ',
       compactToolLabel: 'bash',
-      compactArg: clipSingleLine(strippedCompactCmd || cmdHeader, 320),
+      compactArg: compactSource,
     };
   }
 

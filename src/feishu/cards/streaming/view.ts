@@ -381,7 +381,7 @@ function buildStopButtonElement(
 export const MAX_COMPACT_RECENT_STEPS = 4;
 
 const COMPACT_PROSE_FLAG_RE =
-  /\s+(?:--(?:note|message|summary|title|reason|prompt|body|description)|-m)(?:=|\s+)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)/g;
+  /\s+(?:--(?:note|message|summary|title|reason|prompt|body|description)(?:=|\s+)(?:"[^"]*(?:"|$)|'[^']*(?:'|$)|\S+)|-m\s+(?:"[^"]*(?:"|$)|'[^']*(?:'|$)))/g;
 
 function splitUnquotedShellChain(cmd: string): string[] {
   const segments: string[] = [];
@@ -522,9 +522,13 @@ function withActiveEllipsis(text: string): string {
   return `${text.replace(/(?:…|\.{3})+$/u, "")}…`;
 }
 
+function escapeCompactPlainText(raw: string): string {
+  return escapeCardMarkdownText(raw.replace(/`/g, "'"));
+}
+
 function sanitizeCompactPlainArg(raw: string, maxChars = 52): string {
-  const singleLine = raw.replace(/\s+/g, " ").trim();
-  return escapeCardMarkdownText(clipSingleLine(singleLine, maxChars));
+  const singleLine = raw.replace(/\s+/g, " ").replace(/`/g, "'").trim();
+  return escapeCompactPlainText(clipSingleLine(singleLine, maxChars));
 }
 
 function capitalizeWord(word: string): string {
@@ -703,7 +707,8 @@ function parseSemanticShellSegment(
     const sub = tokens[idx + 1] ?? "";
     const actor =
       /reviewer/i.test(seg) ||
-      (!/coder/i.test(seg) && /reviewer/i.test(rawFullCmd))
+      (!/coder/i.test(seg) &&
+        /reviewer|spec-verify|__specovo_reviewer__/i.test(rawFullCmd))
         ? "Reviewer"
         : "Coder";
 
@@ -739,14 +744,14 @@ function parseSemanticShellSegment(
       return {
         priority: 75,
         phrase:
-          mode === "active" ? `Opening ${actor} tab…` : `Open ${actor} tab`,
+          mode === "active" ? "Opening Reviewer tab…" : "Open Reviewer tab",
       };
     }
     if (domain === "tab" && sub === "close") {
       return {
         priority: 75,
         phrase:
-          mode === "active" ? `Closing ${actor} tab…` : `Close ${actor} tab`,
+          mode === "active" ? "Closing Reviewer tab…" : "Close Reviewer tab",
       };
     }
     if (
@@ -842,7 +847,7 @@ function formatSemanticBashAction(
   if (!summary) {
     return mode === "active" ? "Running command…" : "Run command";
   }
-  const safeSummary = escapeCardMarkdownText(summary);
+  const safeSummary = escapeCompactPlainText(summary);
   return mode === "active"
     ? withActiveEllipsis(`Running ${safeSummary}`)
     : `Run ${safeSummary}`;
