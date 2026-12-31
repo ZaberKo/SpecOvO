@@ -353,6 +353,7 @@ function buildSpinnerVisualElement(params: {
     tag: "markdown",
     element_id: params.elementId,
     text_size: "notation",
+    text_align: "center",
     content: "<font color='blue'>⋯</font>",
   };
 }
@@ -1015,124 +1016,75 @@ function formatCompactToolPhrase(
     : `${fallbackName}${fallbackArg}`;
 }
 
-function formatCompactStepMarkdown(
+function formatCompactActiveMarkdown(
   step: StreamingThinkingBlock | StreamingToolBlock,
-  mode: "history" | "active",
 ): string {
   if (step.kind === "thinking") {
-    return mode === "active" || step.status === "streaming"
-      ? "<font color='grey'>Thinking…</font>"
-      : "<font color='grey'>✓ Thought</font>";
+    return "<font color='grey'>Thinking…</font>";
   }
-  const phrase = formatCompactToolPhrase(step, mode);
-  if (mode === "active") {
-    return `<font color='grey'>${phrase}</font>`;
-  }
-  if (step.status === "error") {
-    return `<font color='red'>\u2007✗\u2003${phrase}</font>`;
-  }
-  return `<font color='grey'>\u2007✓\u2003${phrase}</font>`;
+  const phrase = formatCompactToolPhrase(step, "active");
+  return `<font color='grey'>${phrase}</font>`;
 }
 
 /**
- * Reusable horizontal spinning waiting bar (`[ ⟳ <markdown> | +N earlier? | [ Stop ]? ]`).
+ * Shared 2-column compact timeline row (`16px` centered icon gutter + `weighted` `notation` text column)
+ * so `⋮`, `✓`, `✗`, and the `16px 16px` rotating spinner align pixel-for-pixel across Desktop and Mobile.
  */
-function buildWaitingActivityRow(params: {
-  readonly rowElementId: string;
-  readonly iconElementId: string;
-  readonly textElementId: string;
-  readonly earlierElementId?: string;
-  readonly hiddenEarlierCount?: number;
-  readonly spinnerImgKey?: string;
-  readonly stopActionPayload?: Record<string, unknown>;
-  readonly statusLabel?: string;
-  readonly statusMarkdown?: string;
+function buildCompactTimelineRow(params: {
+  readonly rowElementId?: string;
+  readonly iconElement: CardKitV2NonFormElement;
+  readonly textElementId?: string;
+  readonly textMarkdown: string;
 }): CardKitV2NonFormElement {
-  const label = params.statusLabel?.trim() || "Working…";
-  const markdownContent =
-    params.statusMarkdown?.trim() ||
-    `<font color='grey'>${escapeCardMarkdownText(label)}</font>`;
-  const columns: CardKitV2Column[] = [
-    {
-      tag: "column",
-      width: "auto",
-      vertical_align: "center",
-      elements: [
-        buildSpinnerVisualElement({
-          elementId: params.iconElementId,
-          spinnerImgKey: params.spinnerImgKey,
-        }),
-      ],
-    },
-    {
-      tag: "column",
-      width: "weighted",
-      weight: 1,
-      vertical_align: "center",
-      elements: [
-        {
-          tag: "markdown",
-          element_id: params.textElementId,
-          text_size: "notation",
-          content: markdownContent,
-        },
-      ],
-    },
-  ];
-
-  if (
-    params.hiddenEarlierCount &&
-    params.hiddenEarlierCount > 0 &&
-    params.earlierElementId
-  ) {
-    columns.push({
-      tag: "column",
-      width: "auto",
-      vertical_align: "center",
-      horizontal_align: "right",
-      elements: [
-        {
-          tag: "markdown",
-          element_id: params.earlierElementId,
-          text_size: "notation",
-          content: `<font color='grey'>+${params.hiddenEarlierCount} earlier</font>`,
-        },
-      ],
-    });
-  }
-
-  if (params.stopActionPayload) {
-    columns.push({
-      tag: "column",
-      width: "auto",
-      vertical_align: "center",
-      horizontal_align: "right",
-      elements: [buildStopButtonElement(params.stopActionPayload)],
-    });
-  }
-
   return {
     tag: "column_set",
-    element_id: params.rowElementId,
+    ...(params.rowElementId ? { element_id: params.rowElementId } : {}),
     flex_mode: "none",
     horizontal_spacing: "small",
-    columns,
+    margin: "0px",
+    columns: [
+      {
+        tag: "column",
+        width: "16px",
+        horizontal_align: "center",
+        vertical_align: "center",
+        elements: [params.iconElement],
+      },
+      {
+        tag: "column",
+        width: "weighted",
+        weight: 1,
+        vertical_align: "center",
+        elements: [
+          {
+            tag: "markdown",
+            ...(params.textElementId ? { element_id: params.textElementId } : {}),
+            text_size: "notation",
+            content: params.textMarkdown,
+          },
+        ],
+      },
+    ],
   };
 }
 
 /**
- * Builds the borderless 3+1 live action feed for `showActivity === false`:
+ * Builds the borderless `16px`-aligned 3+1 live action feed for `showActivity === false`:
+ * - optional top-left vertical timeline spine row (`⋮` + `+<N> earlier`) when older concrete tool actions rolled off,
  * - up to `MAX_COMPACT_RECENT_STEPS - 1` (`3`) recent completed concrete tool actions
- *   (omitting completed `Thinking` / `subagent_spawn` rows and omitting any top `… N earlier steps` line),
- * - bottom horizontal spinning active row (`⟳ <active action>` + optional right-aligned `+N earlier` + optional `[ Stop ]`).
+ *   (omitting completed `Thinking` / `subagent_spawn` rows),
+ * - bottom horizontal spinning active row (`⟳` + `<active action>`),
+ * - optional stationary top-right `[ Stop ]` button (`vertical_align: "top"`) inside `containerElementId`
+ *   (`str_stop_row` at root so startup zombie-card `cardElement.update` atomically replaces the entire top block).
  */
 function buildCompactRollingActivityElements(params: {
   readonly steps: readonly (StreamingThinkingBlock | StreamingToolBlock)[];
-  readonly historyElementId: string;
-  readonly rowElementId: string;
+  readonly containerElementId: string;
+  readonly activeRowElementId?: string;
   readonly iconElementId: string;
   readonly textElementId: string;
   readonly earlierElementId?: string;
+  readonly minimalOnly?: boolean;
   readonly spinnerImgKey?: string;
   readonly stopActionPayload?: Record<string, unknown>;
   readonly fallbackActiveMarkdown?: string;
@@ -1155,51 +1107,109 @@ function buildCompactRollingActivityElements(params: {
 
   const activeMarkdown =
     activeIdx >= 0
-      ? formatCompactStepMarkdown(steps[activeIdx]!, "active")
+      ? formatCompactActiveMarkdown(steps[activeIdx]!)
       : params.fallbackActiveMarkdown ?? "<font color='grey'>Working…</font>";
 
-  const priorActionSteps = steps.filter(
-    (step, idx) =>
-      idx !== activeIdx && !isStepOmittedFromCompactHistory(step),
-  );
-  const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
-  const visiblePrior = priorActionSteps.slice(-maxHistoryRows);
-  const hiddenEarlierCount = priorActionSteps.length - visiblePrior.length;
+  const timelineRows: CardKitV2NonFormElement[] = [];
 
-  const historyLines = visiblePrior.map((step) =>
-    formatCompactStepMarkdown(step, "history"),
-  );
+  if (!params.minimalOnly) {
+    const priorActionSteps = steps.filter(
+      (step, idx): step is StreamingToolBlock =>
+        idx !== activeIdx &&
+        step.kind === "tool" &&
+        !isStepOmittedFromCompactHistory(step),
+    );
+    const maxHistoryRows = Math.max(1, MAX_COMPACT_RECENT_STEPS - 1);
+    const visiblePrior = priorActionSteps.slice(-maxHistoryRows);
+    const hiddenEarlierCount = priorActionSteps.length - visiblePrior.length;
 
-  const out: CardKitV2NonFormElement[] = [];
-  if (historyLines.length > 0) {
-    out.push({
-      tag: "markdown",
-      element_id: params.historyElementId,
-      text_size: "notation",
-      content: neutralizeNonFeishuMarkdownImages(historyLines.join("\n")),
-    });
+    if (hiddenEarlierCount > 0) {
+      timelineRows.push(
+        buildCompactTimelineRow({
+          iconElement: {
+            tag: "markdown",
+            text_size: "notation",
+            text_align: "center",
+            content: "<font color='grey'>⋮</font>",
+          },
+          ...(params.earlierElementId
+            ? { textElementId: params.earlierElementId }
+            : {}),
+          textMarkdown: `<font color='grey'>+${hiddenEarlierCount} earlier</font>`,
+        }),
+      );
+    }
+
+    for (const step of visiblePrior) {
+      const phrase = neutralizeNonFeishuMarkdownImages(
+        formatCompactToolPhrase(step, "history"),
+      );
+      const isErr = step.status === "error";
+      timelineRows.push(
+        buildCompactTimelineRow({
+          iconElement: {
+            tag: "markdown",
+            text_size: "notation",
+            text_align: "center",
+            content: isErr
+              ? "<font color='red'>✗</font>"
+              : "<font color='grey'>✓</font>",
+          },
+          textMarkdown: `<font color='${isErr ? "red" : "grey"}'>${phrase}</font>`,
+        }),
+      );
+    }
   }
-  out.push(
-    buildWaitingActivityRow({
-      rowElementId: params.rowElementId,
-      iconElementId: params.iconElementId,
+
+  timelineRows.push(
+    buildCompactTimelineRow({
+      ...(params.activeRowElementId
+        ? { rowElementId: params.activeRowElementId }
+        : {}),
+      iconElement: buildSpinnerVisualElement({
+        elementId: params.iconElementId,
+        spinnerImgKey: params.spinnerImgKey,
+      }),
       textElementId: params.textElementId,
-      ...(params.earlierElementId
-        ? { earlierElementId: params.earlierElementId }
-        : {}),
-      ...(hiddenEarlierCount > 0 ? { hiddenEarlierCount } : {}),
-      spinnerImgKey: params.spinnerImgKey,
-      ...(params.stopActionPayload
-        ? { stopActionPayload: params.stopActionPayload }
-        : {}),
-      statusMarkdown: neutralizeNonFeishuMarkdownImages(activeMarkdown),
+      textMarkdown: neutralizeNonFeishuMarkdownImages(activeMarkdown),
     }),
   );
-  return out;
+
+  const outerColumns: CardKitV2Column[] = [
+    {
+      tag: "column",
+      width: "weighted",
+      weight: 1,
+      vertical_align: "top",
+      vertical_spacing: "4px",
+      elements: timelineRows,
+    },
+  ];
+
+  if (params.stopActionPayload) {
+    outerColumns.push({
+      tag: "column",
+      width: "auto",
+      vertical_align: "top",
+      horizontal_align: "right",
+      elements: [buildStopButtonElement(params.stopActionPayload)],
+    });
+  }
+
+  return [
+    {
+      tag: "column_set",
+      element_id: params.containerElementId,
+      flex_mode: "none",
+      horizontal_spacing: "small",
+      columns: outerColumns,
+    },
+  ];
 }
 
 interface BlockRenderTuning {
   readonly showActivity: boolean;
+  readonly compactMinimalActivity?: boolean;
   readonly spinnerImgKey?: string;
   readonly earlierStepsLogMaxChars: number;
   readonly maxFieldUtf8Bytes?: number;
@@ -1403,16 +1413,16 @@ function renderSubagentBlock(
       hasMiddleActivityElements = true;
     }
   } else if (isStreamingPhase && block.status === "running") {
-    const histId = claimUniqueId(
-      alloc,
-      `sa_wh_${saSuffix}`,
-      "sa_wh",
-      () => alloc.subagentCounter++,
-    );
-    const rowId = claimUniqueId(
+    const containerId = claimUniqueId(
       alloc,
       `sa_wt_${saSuffix}`,
       "sa_wt",
+      () => alloc.subagentCounter++,
+    );
+    const actId = claimUniqueId(
+      alloc,
+      `sa_wa_${saSuffix}`,
+      "sa_wa",
       () => alloc.subagentCounter++,
     );
     const iconId = claimUniqueId(
@@ -1436,11 +1446,12 @@ function renderSubagentBlock(
     innerElements.push(
       ...buildCompactRollingActivityElements({
         steps: block.children,
-        historyElementId: histId,
-        rowElementId: rowId,
+        containerElementId: containerId,
+        activeRowElementId: actId,
         iconElementId: iconId,
         textElementId: txtId,
         earlierElementId: earId,
+        minimalOnly: tuning.compactMinimalActivity,
         spinnerImgKey: tuning.spinnerImgKey,
       }),
     );
@@ -1655,6 +1666,7 @@ function buildElementsFromBlocks(params: {
   );
   let earlierStepsLogMaxChars = DEFAULT_EARLIER_STEPS_LOG_CHARS;
   let maxFieldUtf8Bytes: number | undefined;
+  let compactMinimalActivity = false;
 
   const renderCurrent = (): CardKitV2Element[] => {
     const alloc: RenderIdAllocator = {
@@ -1665,6 +1677,7 @@ function buildElementsFromBlocks(params: {
     };
     const tuning: BlockRenderTuning = {
       showActivity,
+      compactMinimalActivity,
       spinnerImgKey,
       earlierStepsLogMaxChars,
       maxFieldUtf8Bytes,
@@ -1859,7 +1872,16 @@ function buildElementsFromBlocks(params: {
     }
   }
 
-  // Extreme tag-count guard (e.g. > 180 separate root blocks): coalesce non-active root blocks first.
+  // Extreme tag-count guard (e.g. > 180 separate root blocks or many concurrent Subagents):
+  // under `showActivity === false`, collapse inner running Subagent activity feeds to 1 active spinner row first
+  // before folding outer Subagent panels.
+  if (!fitsTagBudget() && !showActivity && !compactMinimalActivity) {
+    compactMinimalActivity = true;
+    elements = renderCurrent();
+    if (fitsBudget()) {
+      return elements;
+    }
+  }
   if (!fitsTagBudget()) {
     for (let i = 0; i < rawBlocks.length; i += 1) {
       if (!keptRootIndices.has(i) || keptRootIndices.size <= 1) {
@@ -2140,8 +2162,8 @@ export function buildStreamingReplyCard(
 
     topElements = buildCompactRollingActivityElements({
       steps: rootActivitySteps,
-      historyElementId: "str_wait_hst",
-      rowElementId: "str_stop_row",
+      containerElementId: "str_stop_row",
+      activeRowElementId: "str_wait_act",
       iconElementId: "str_wait_ico",
       textElementId: "str_wait_txt",
       earlierElementId: "str_wait_ear",

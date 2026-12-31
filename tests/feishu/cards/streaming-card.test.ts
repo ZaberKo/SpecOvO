@@ -1073,13 +1073,25 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(duringFifthJson).not.toContain("earlier step");
     expect(duringFifthJson).not.toContain("str_wait_ear");
     expect(duringFifthJson).not.toContain("✓ Thought");
-    expect(duringFifthJson).toContain("\u2007✓\u2003Switch stage → Apply");
+    expect(duringFifthJson).toContain('"width":"16px"');
+    expect(duringFifthJson).toContain("<font color='grey'>✓</font>");
+    expect(duringFifthJson).toContain("<font color='grey'>Switch stage → Apply</font>");
     expect(duringFifthJson).not.toContain("--note");
     expect(duringFifthJson).not.toContain("cd .");
-    expect(duringFifthJson).toContain("\u2007✓\u2003Read spec/OVERVIEW.md:1-40");
-    expect(duringFifthJson).toContain("\u2007✓\u2003Check Subagents");
+    expect(duringFifthJson).toContain("<font color='grey'>Read spec/OVERVIEW.md:1-40</font>");
+    expect(duringFifthJson).toContain("<font color='grey'>Check Subagents</font>");
     expect(duringFifthJson).toContain("Searching");
     expect(duringFifthJson).toContain("feishu cardkit 2.0");
+    // Stationary top-right `[ Stop ]` column (`vertical_align: "top"`) inside `str_stop_row`
+    const topStopRow = duringFifthStep.body.elements[0] as {
+      tag: string;
+      element_id?: string;
+      columns?: Array<{ vertical_align?: string; elements?: Array<{ element_id?: string }> }>;
+    };
+    expect(topStopRow.tag).toBe("column_set");
+    expect(topStopRow.element_id).toBe("str_stop_row");
+    expect(topStopRow.columns?.[1]?.vertical_align).toBe("top");
+    expect(topStopRow.columns?.[1]?.elements?.[0]?.element_id).toBe("str_stop_btn");
     // Zero inline-code backticks anywhere in compact progress rows
     expect(duringFifthJson).not.toContain("`");
     // Tool outputs never appear in compact mode
@@ -1109,13 +1121,12 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     });
     const liveDuringText = mock.updatedCards.get(started.cardId)?.at(-1)!;
     expect(JSON.stringify(liveDuringText)).toContain("Generating reply…");
-    expect(liveDuringText.body.elements[0]?.element_id).toBe("str_wait_hst");
-    expect(liveDuringText.body.elements[1]?.element_id).toBe("str_stop_row");
-    expect(liveDuringText.body.elements[2]).toMatchObject({
+    expect(liveDuringText.body.elements[0]?.element_id).toBe("str_stop_row");
+    expect(liveDuringText.body.elements[1]).toMatchObject({
       tag: "hr",
       element_id: "str_act_hr",
     });
-    expect(liveDuringText.body.elements[3]?.tag).toBe("markdown");
+    expect(liveDuringText.body.elements[2]?.tag).toBe("markdown");
     await session.handleTurnEvent({
       type: "text_end",
       streamId: "s_hide_2",
@@ -1177,15 +1188,14 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const liveDuringSubagent = mock.updatedCards.get(started.cardId)?.at(-1)!;
     assertValidCardV2Schema(liveDuringSubagent);
     const liveDuringSubagentJson = JSON.stringify(liveDuringSubagent);
-    // Top-level ordering: borderless `[str_wait_hst, str_stop_row, str_act_hr]` sits at the VERY TOP, strictly ABOVE conversational text and `Subagent k9m2xp`!
-    expect(liveDuringSubagent.body.elements[0]?.element_id).toBe("str_wait_hst");
-    expect(liveDuringSubagent.body.elements[1]?.element_id).toBe("str_stop_row");
-    expect(liveDuringSubagent.body.elements[2]).toMatchObject({
+    // Top-level ordering: borderless `[str_stop_row, str_act_hr]` sits at the VERY TOP, strictly ABOVE conversational text and `Subagent k9m2xp`!
+    expect(liveDuringSubagent.body.elements[0]?.element_id).toBe("str_stop_row");
+    expect(liveDuringSubagent.body.elements[1]).toMatchObject({
       tag: "hr",
       element_id: "str_act_hr",
     });
-    expect(liveDuringSubagent.body.elements[3]?.tag).toBe("markdown");
-    expect(liveDuringSubagent.body.elements[4]?.tag).toBe("collapsible_panel");
+    expect(liveDuringSubagent.body.elements[2]?.tag).toBe("markdown");
+    expect(liveDuringSubagent.body.elements[3]?.tag).toBe("collapsible_panel");
     // Both the running Subagent's borderless inner ticker (`sa_wi_0`) AND the root top ticker (`str_wait_ico`) are rendered without extra boxes or backticks!
     expect(liveDuringSubagentJson).not.toContain("interactive_container");
     expect(liveDuringSubagentJson).not.toContain("`");
@@ -1193,14 +1203,15 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_wi_0"');
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ico"');
     expect(liveDuringSubagentJson).toContain("Waiting for Subagent k9m2xp…");
-    // Root has 4 completed concrete actions (`Switch stage → Apply` rolled off) -> right-aligned `+1 earlier` (`str_wait_ear`) appears!
+    // Root has 4 completed concrete actions (`Switch stage → Apply` rolled off) -> top-left `⋮` + `+1 earlier` (`str_wait_ear`) appears above the 3 visible `✓` rows!
+    expect(liveDuringSubagentJson).toContain("<font color='grey'>⋮</font>");
     expect(liveDuringSubagentJson).toContain('"element_id":"str_wait_ear"');
     expect(liveDuringSubagentJson).toContain("+1 earlier");
     expect(liveDuringSubagentJson).toContain("Reporting → Orchestrator…");
     expect(liveDuringSubagentJson).not.toContain("正在核查焦点恢复与抽屉互斥");
     expect(liveDuringSubagentJson).not.toContain("earlier step");
     expect(liveDuringSubagentJson).not.toContain("✓ Thought");
-    expect(liveDuringSubagentJson).toContain("\u2007✓\u2003Read src/search-3.ts");
+    expect(liveDuringSubagentJson).toContain("<font color='grey'>Read src/search-3.ts</font>");
     expect(liveDuringSubagentJson).toContain('"element_id":"sa_tsk_0"');
     expect(liveDuringSubagentJson).toContain("Task prompt");
     expect(liveDuringSubagentJson).toContain(fullTaskPrompt);
@@ -1305,9 +1316,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const afterHerdrWaitJson = JSON.stringify(
       mock.updatedCards.get(started.cardId)?.at(-1),
     );
-    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Dispatch to Coder");
-    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Open Reviewer tab");
-    expect(afterHerdrWaitJson).toContain("\u2007✓\u2003Reviewer turn completed");
+    expect(afterHerdrWaitJson).toContain("<font color='grey'>Dispatch to Coder</font>");
+    expect(afterHerdrWaitJson).toContain("<font color='grey'>Open Reviewer tab</font>");
+    expect(afterHerdrWaitJson).toContain("<font color='grey'>Reviewer turn completed</font>");
 
     const longShellCmd =
       "pnpm exec vitest run tests/feishu/cards/streaming-card.test.ts tests/feishu/cards/cards.test.ts --reporter=verbose";
@@ -1335,12 +1346,14 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     const afterSubagentToolsJson = JSON.stringify(
       mock.updatedCards.get(started.cardId)?.at(-1),
     );
-    // Rolling 3-history window: `Dispatch to Coder` rolled off once 4th step (`✗ Run ...`) finished, leaving `Open Reviewer tab`, `Reviewer turn completed`, and red `✗ Run ...`!
-    expect(afterSubagentToolsJson).not.toContain("\u2007✓\u2003Dispatch to Coder");
-    expect(afterSubagentToolsJson).toContain("\u2007✓\u2003Open Reviewer tab");
-    expect(afterSubagentToolsJson).toContain("\u2007✓\u2003Reviewer turn completed");
-    expect(afterSubagentToolsJson).toContain("<font color='red'>\u2007✗\u2003Run pnpm exec vitest run");
-    // Inside `k9m2xp`, 8 child concrete actions completed (3 visible + 5 rolled off) -> right-aligned `+5 earlier` (`sa_we_0`) appears!
+    // Rolling 3-history window: `Dispatch to Coder` rolled off once 4th step (`✗ Run ...`) finished, leaving `Open Reviewer tab`, `Reviewer turn completed`, and red `✗` + `Run ...`!
+    expect(afterSubagentToolsJson).not.toContain("<font color='grey'>Dispatch to Coder</font>");
+    expect(afterSubagentToolsJson).toContain("<font color='grey'>Open Reviewer tab</font>");
+    expect(afterSubagentToolsJson).toContain("<font color='grey'>Reviewer turn completed</font>");
+    expect(afterSubagentToolsJson).toContain("<font color='red'>✗</font>");
+    expect(afterSubagentToolsJson).toContain("<font color='red'>Run pnpm exec vitest run");
+    // Inside `k9m2xp`, 8 child concrete actions completed (3 visible + 5 rolled off) -> top-left `⋮` + `+5 earlier` (`sa_we_0`) appears!
+    expect(afterSubagentToolsJson).toContain("<font color='grey'>⋮</font>");
     expect(afterSubagentToolsJson).toContain('"element_id":"sa_we_0"');
     expect(afterSubagentToolsJson).toContain("+5 earlier");
 
@@ -1389,9 +1402,9 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
       text: "",
     });
     const vocabJson = JSON.stringify(vocabCheckCard);
-    expect(vocabJson).toContain("\u2007✓\u2003Start workflow refine-layout");
-    expect(vocabJson).toContain("\u2007✓\u2003Read Feishu doc");
-    expect(vocabJson).toContain("\u2007✓\u2003Finish workflow (keep branch)");
+    expect(vocabJson).toContain("<font color='grey'>Start workflow refine-layout</font>");
+    expect(vocabJson).toContain("<font color='grey'>Read Feishu doc</font>");
+    expect(vocabJson).toContain("<font color='grey'>Finish workflow (keep branch)</font>");
     expect(vocabJson).toContain("Sending approval card…");
     // Verify quoted flag arguments, quoted >=22-char slugs, `herdr tab close` / `workspace list`, chained `tab close reviewer-r1` + `agent prompt CODER`, and clean fallback `Run <cmd>` quote preservation!
     const quoteEdgeCases: ReadonlyArray<readonly [string, string]> = [
@@ -1469,8 +1482,18 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
         ],
         text: "",
       });
-      const histContent = (probeCard.body.elements[0] as { content?: string })?.content ?? "";
-      expect(histContent).toContain(expectedLabel.replace(/^✓ /, "\u2007✓\u2003"));
+      const outerRow = probeCard.body.elements[0] as {
+        columns?: Array<{
+          elements?: Array<{
+            columns?: Array<{ elements?: Array<{ content?: string }> }>;
+          }>;
+        }>;
+      };
+      const firstTimelineRow = outerRow.columns?.[0]?.elements?.[0];
+      const iconContent = firstTimelineRow?.columns?.[0]?.elements?.[0]?.content ?? "";
+      const histContent = firstTimelineRow?.columns?.[1]?.elements?.[0]?.content ?? "";
+      expect(iconContent).toBe("<font color='grey'>✓</font>");
+      expect(histContent).toBe(`<font color='grey'>${expectedLabel.replace(/^✓ /, "")}</font>`);
       expect(histContent).not.toContain("`");
       expect(histContent).not.toContain('…"');
       expect(histContent).not.toContain("…'");
@@ -2232,13 +2255,41 @@ describe("StreamingReplyCardSession & teeStreamForTurnEvents deduplication", () 
     expect(Buffer.byteLength(JSON.stringify(stressCard), "utf8")).toBeLessThanOrEqual(
       CARD_COALESCE_BYTE_THRESHOLD,
     );
-    expect(stressCard.body.elements[0]?.element_id).toBe("str_wait_hst");
-    expect(stressCard.body.elements[1]?.element_id).toBe("str_stop_row");
-    expect(stressCard.body.elements[2]?.element_id).toBe("str_act_hr");
-    const stressBodyBelowActivity = JSON.stringify(stressCard.body.elements.slice(3));
+    expect(stressCard.body.elements[0]?.element_id).toBe("str_stop_row");
+    expect(stressCard.body.elements[1]?.element_id).toBe("str_act_hr");
+    const stressBodyBelowActivity = JSON.stringify(stressCard.body.elements.slice(2));
     expect(stressBodyBelowActivity).not.toContain("SECRET_HIDDEN_THOUGHT_");
     expect(stressBodyBelowActivity).not.toContain("SECRET_HIDDEN_TOOL_");
     expect(JSON.stringify(stressCard)).not.toContain("SECRET_HIDDEN_THOUGHT_");
+
+    // 5. Concurrent running Subagents each with 5+ inner child actions under `showActivity: false` stay strictly `<= 185` tags!
+    const multiSubBlocks: StreamingTurnBlock[] = Array.from({ length: 7 }, (_, i) => ({
+      id: `sa_conc_${i}`,
+      kind: "subagent" as const,
+      subagentId: `sc${String(i).padStart(4, "0")}`,
+      description: `Concurrent task ${i}`,
+      prompt: `Run concurrent task ${i}`,
+      status: "running" as const,
+      children: Array.from({ length: 6 }, (__, c) => ({
+        id: `sa_tl_${i}_${c}`,
+        kind: "tool" as const,
+        toolCallId: `tc_${i}_${c}`,
+        toolName: "read",
+        status: c === 5 ? ("running" as const) : ("done" as const),
+        title: `✓ read src/mod-${c}.ts`,
+        detailMarkdown: "`src/mod.ts`",
+      })),
+    }));
+    const multiSubCard = buildStreamingReplyCard({
+      phase: "streaming",
+      showActivity: false,
+      spinnerImgKey: "img_v3_0238_spinner",
+      stopActionPayload: { scope: "bound_group", projectId: "demo-app", threadId: "omt_multi" },
+      blocks: multiSubBlocks,
+      text: "",
+    });
+    assertValidCardV2Schema(multiSubCard);
+    expect(countCardKitTagNodes(multiSubCard)).toBeLessThanOrEqual(185);
   });
 
   it("renders upward 6-char Parent ID send_message as 'send_message → Orchestrator' and preserves '↳ <description>' across real isResume subagent_start end-to-end", async () => {

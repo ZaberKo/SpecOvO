@@ -7,10 +7,11 @@
 
 ## Settled Decisions
 
-- **[GLOBAL] Borderless top 3+1 live action feed with quiet right-aligned `+N earlier` counter (`showActivity: false`)**:
+- **[GLOBAL] Borderless top 3+1 live action feed with stationary top-right `[ Stop ]`, left vertical `⋮` `+N earlier` spine & `16px`-aligned icon gutter (`showActivity: false`)**:
   - Render the live progress feed flush at the **top** of `StreamingReplyCard` while `phase === "streaming"` (zero outer `interactive_container` box), separated from any `Subagent` panels and conversational `Text` blocks below by a single `{ tag: "hr", element_id: "str_act_hr" }` rule (omitted when no `Subagent` or `Text` exists below yet; removed completely when `phase === "completed"`).
-  - Keep the left column strictly aligned on concrete actions: up to `3` recent completed concrete tool actions + `1` live spinning active row (omitting completed `Thinking` / `subagent_spawn` rows from the completed trail, while `Thinking…` / `Spawning Subagent…` still display live on the spinner row when active).
-  - Whenever older completed concrete tool actions have rolled out of the 3-row completed trail (`hiddenCount > 0`), display a quiet, borderless, pill-free muted `notation` counter `<font color='grey'>+<N> earlier</font>` right-aligned on the active spinner row (`str_wait_ear` immediately to the left of `[ Stop ]` at root; `sa_we_<n>` at the right edge inside expanded `running` `Subagent` panels).
+  - Align every compact progress row (`⋮`, `✓`, `✗`, and `⟳`) in a shared 2-column CardKit 2.0 `column_set` grid (left `column` fixed `width: "16px"` with `horizontal_align: "center"` + `horizontal_spacing: "small"` + right `weighted` `notation` text column) so both the icon center axis and the text start edge align pixel-for-pixel across Desktop and Mobile without Unicode space-width guessing.
+  - Keep up to `3` recent completed concrete tool action rows + `1` live spinning active row (omitting completed `Thinking` / `subagent_spawn` rows from the completed trail, while `Thinking…` / `Spawning Subagent…` still display live on the spinner row when active); whenever older completed concrete tool actions have rolled out of the 3-row completed trail (`hiddenCount > 0`), render a left-aligned timeline spine row at the top of the stack (`<font color='grey'>⋮</font>` in the `16px` icon column + `<font color='grey'>+<N> earlier</font>` in the right text column: `str_wait_ear` at root, `sa_we_<n>` inside expanded `running` `Subagent` panels).
+  - Pin `[ Stop ]` (`str_stop_btn`) stationary at the **top-right corner** of the root progress block (`str_stop_row` outer 2-column `column_set` with `vertical_align: "top"` on the right `auto` column so `[ Stop ]` never floats awkwardly in the middle of the card and `sealZombieStreamingCard` replaces `str_stop_row` atomically on crash recovery).
   - Render every completed and active action row in one unified, pill-free English UI action vocabulary, sanitizing backticks to single quotes, and set `transparent: true` on CardKit 2.0 `{ tag: "img" }` spinner elements (`[255, 255, 255]` on GIF89a palette index 0).
 - **[GLOBAL] Self-explanatory `Subagent` panel internals (`Task prompt` collapsed 1-line bar + `Result` subheading + calm completed `grey` chrome)**:
   - Render `block.prompt` inside a 1-line collapsed-by-default (`expanded: false`) inner `collapsible_panel` (`sa_tsk_<n>`, `border.color: "grey"`, `header.background_color: "grey"`, titled `Task prompt` or `Task prompt · +<N> follow-up(s)` when `↳ Follow-up:` instructions were appended) preserving 100% of the untruncated Markdown (`escapeCardMarkdownOutsideCode`) when clicked open without flooding the screen while `Subagent` runs or burying the returned report when finished.
@@ -21,4 +22,4 @@
 
 ## Open Frontier
 
-(None — ready for visual verification and completion.)
+None — converged and confirmed by user (`Option A`).

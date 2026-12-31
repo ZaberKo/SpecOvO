@@ -455,7 +455,7 @@ export interface CardKitV2SelectStatic {
 
 export interface CardKitV2Column {
   tag: "column";
-  width?: "auto" | "weighted";
+  width?: "auto" | "weighted" | `${number}px`;
   weight?: number;
   vertical_align?: "top" | "center" | "bottom";
   horizontal_align?: "left" | "center" | "right";
